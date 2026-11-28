@@ -344,6 +344,7 @@ mod tests {
             addr: "127.0.0.1:7000".into(),
             ed_pub: [0; 32],
             ed_pub_set: false,
+            pub64: None,
         });
         assert_eq!(
             super::trusted_bot_by_host(&st, "BOT6!~b@SHARED.host"),

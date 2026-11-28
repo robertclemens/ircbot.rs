@@ -47,10 +47,16 @@ fn b2_aad(sender_uuid: &str, recipient_uuid: &str) -> Vec<u8> {
     aad
 }
 
-/// Open a ~B2 frame from trusted bot `ti` and run it.  `sender_nick` is the
-/// PRIVMSG source (None on the relay path): OPME ops that nick, so it only
-/// works over PRIVMSG.
-fn open_and_dispatch(state: &mut BotState, ti: usize, b64: &str, sender_nick: Option<&str>) {
+/// Open a ~B2 frame from trusted bot `ti` and run it.  `sender_nick` /
+/// `sender_mask` are the PRIVMSG source and its nick!user@host (None on the
+/// relay path): OPME ops that nick, so it only works over PRIVMSG.
+fn open_and_dispatch(
+    state: &mut BotState,
+    ti: usize,
+    b64: &str,
+    sender_nick: Option<&str>,
+    sender_mask: Option<&str>,
+) {
     let sender = state.trusted_bots[ti].clone();
     if !sender.has_pub || sender.uuid.is_empty() {
         logm!(
@@ -162,8 +168,10 @@ fn open_and_dispatch(state: &mut BotState, ti: usize, b64: &str, sender_nick: Op
         }
     } else if eq_ic(verb, "NETPROBE-OK") {
         let srv = t.next(" ");
+        let by_srv = t.next(" ");
+        let seen = t.next(" ");
         if let Some(n) = sender_nick {
-            crate::pool::netproof_ok(state, arg1, srv, n);
+            crate::pool::netproof_ok(state, arg1, srv, n, by_srv, seen);
         }
     } else if eq_ic(verb, "OPME") {
         // Only where we can: in the channel and opped (as OPUSER).  The sender
@@ -208,17 +216,24 @@ fn open_and_dispatch(state: &mut BotState, ti: usize, b64: &str, sender_nick: Op
                 // the sender itself: its published mask, checked live
                 let m = sender.mask.clone();
                 channel::invite_check_start(state, "", arg1, arg2, &m, "");
+            } else if let (Some(sn), Some(sm)) = (sender_nick, sender_mask)
+                && irc_eq(arg2, sn)
+            {
+                // the sender itself on a nick its stored mask does not name
+                // (a standalone pattern, an alt nick): the mask it messaged
+                // us from, checked live (2.5.5 D4)
+                channel::invite_check_start(state, "", arg1, arg2, sm, "");
             } else {
-                // a 2.5.3 sender's person invite (no mask): as before,
-                // unchecked -- 2.5.5 drops this form
+                // a third nick with no mask to check: never (2.5.5 D4)
+                let who = auth::who(state, 'b', &sender.uuid);
                 logm!(
                     state,
                     L_INFO,
-                    "[BOT-COMMS] Inviting {} to {} (older bot's request, unchecked)\n",
+                    "[BOT-COMMS] Not inviting {} to {} for {}: not the sender, and no mask to check\n",
                     arg2,
-                    arg1
+                    arg1,
+                    who
                 );
-                ircf!(state, "INVITE {} {}\r\n", arg2, arg1);
             }
         }
     } else if eq_ic(verb, "OPUSER") {
@@ -270,19 +285,16 @@ fn open_and_dispatch(state: &mut BotState, ti: usize, b64: &str, sender_nick: Op
             && state.chans[ci].status == ChanStatus::In
             && state.chans[ci].i_am_opped
         {
-            // a 2.5.3 sender (no mask): as before, +bitch only -- 2.5.5 drops
-            // this form
-            let (found, auth) = crate::chanlive::member_authorised(state, ci, arg2);
-            if !crate::chanlive::bitch(state, ci) || (found && auth) {
-                logm!(
-                    state,
-                    L_INFO,
-                    "[BOT-COMMS] Opping {} in {} (bot req)\n",
-                    arg2,
-                    arg1
-                );
-                ircf!(state, "MODE {} +o {}\r\n", arg1, arg2);
-            }
+            // no mask to check (the 2.5.3 form): never (2.5.5 D4)
+            let who = auth::who(state, 'b', &sender.uuid);
+            logm!(
+                state,
+                L_INFO,
+                "[BOT-COMMS] Not opping {} in {} for {}: no mask to check\n",
+                arg2,
+                arg1,
+                who
+            );
         }
     } else if eq_ic(verb, "UNBANUSER") {
         // UNBANUSER #chan nick!user@host: lift the bans that match a person
@@ -339,7 +351,7 @@ pub fn process_payload(state: &mut BotState, payload: &str) {
         return;
     };
     match auth::trusted_bot_by_uuid(state, uuid) {
-        Some(ti) => open_and_dispatch(state, ti, b64, None),
+        Some(ti) => open_and_dispatch(state, ti, b64, None, None),
         None => logm!(
             state,
             L_CMD,
@@ -356,7 +368,7 @@ pub fn handle_privmsg(state: &mut BotState, nick: &str, user_host: &str, message
         return false;
     };
     match auth::trusted_bot_by_host(state, user_host) {
-        Some(ti) => open_and_dispatch(state, ti, b64, Some(nick)),
+        Some(ti) => open_and_dispatch(state, ti, b64, Some(nick), Some(user_host)),
         None => logm!(
             state,
             L_CMD,

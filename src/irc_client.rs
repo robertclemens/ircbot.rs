@@ -677,6 +677,13 @@ pub fn disconnect(state: &mut BotState) {
     sendq::clear(state);
     chanlive::isupport_reset(state);
     state.net_check = 0; // the next link is checked afresh
+    // 2.5.5 F1: a mask this link never verified is not carried to the next
+    // (its own 352 says what the next server shows).
+    if state.own_mask_held {
+        state.actual_hostname.clear();
+        state.actual_hostname_ts = 0;
+        state.own_mask_held = false;
+    }
     pool::link_note(state, "down", None);
     channel::join_gate_irc_down(state);
     channel::reset_status(state);
@@ -1030,6 +1037,8 @@ pub fn connect(state: &mut BotState) {
         port_idx: None,
         addrs: Vec::new(),
         next: 0,
+        fam_skip: 0,
+        fam_ok: 0,
         vhost,
         conn: None,
         tls: None,
@@ -1058,6 +1067,9 @@ pub struct IrcDial {
     /// Its addresses; addrs[next..] still to try.
     addrs: Vec<std::net::SocketAddr>,
     next: usize,
+    /// This port's addresses outside / inside the vhost's family (2.5.5 C6).
+    fam_skip: usize,
+    fam_ok: usize,
     vhost: Option<std::net::IpAddr>,
     /// The address in flight: its socket (registered) and token.
     conn: Option<(mio::net::TcpStream, mio::Token, std::net::SocketAddr)>,
@@ -1092,8 +1104,10 @@ fn dial_next(state: &mut BotState) {
             if let Some(v) = vhost
                 && v.is_ipv4() != addr.is_ipv4()
             {
+                d.fam_skip += 1;
                 continue;
             }
+            d.fam_ok += 1;
             let sock = match net::new_socket(&addr, vhost) {
                 Ok(s) => s,
                 Err(e) if vhost.is_some() => {
@@ -1126,7 +1140,33 @@ fn dial_next(state: &mut BotState) {
             }
             return;
         }
+        // 2.5.5 C6: a vhost of one family and a server with addresses only in
+        // the other would otherwise end the attempt with no word at all.
+        let warn = match (d.port_idx, d.vhost) {
+            (Some(pi), Some(v)) if d.fam_skip > 0 && d.fam_ok == 0 => Some((
+                d.host.clone(),
+                d.ports[pi].clone(),
+                if v.is_ipv6() { "IPv6" } else { "IPv4" },
+            )),
+            _ => None,
+        };
+        d.fam_skip = 0;
+        d.fam_ok = 0;
         let idx = d.port_idx.map_or(0, |i| i + 1);
+        if let Some((h, p, fam)) = warn {
+            logm!(
+                state,
+                L_INFO,
+                "[WARN] {}:{} has no {} address for VHOST {}: skipped\n",
+                h,
+                p,
+                fam,
+                state.vhost
+            );
+        }
+        let Some(d) = state.irc_dial.as_mut() else {
+            return;
+        };
         if idx >= d.ports.len() {
             state.irc_dial = None;
             return;

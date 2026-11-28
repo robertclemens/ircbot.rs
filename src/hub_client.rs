@@ -20,11 +20,12 @@ use crate::cstr::{
 };
 use crate::net::{self, ReadOutcome};
 use crate::state::{
-    BotState, BotTreeRow, ChanReq, ChanStatus, HubAuthState, MaskRecord, OWN_REQ_OP, S_AUTHED,
-    S_CONNECTED, UchanRecord, UflagRecord, UserRecord, lww_accepts, opt_accepts,
+    BotState, BotTreeRow, ChanReq, ChanStatus, HubAuthState, MaskRecord, S_AUTHED, S_CONNECTED,
+    UchanRecord, UflagRecord, UserRecord, lww_accepts, opt_accepts,
 };
 use crate::{
-    access, bot_comms, chancfg, chanenf, chanlive, channel, config, ircf, logm, pool, updater,
+    access, bot_comms, chancfg, chanenf, chanlive, channel, config, field_codec, ircf, logm, pool,
+    updater,
 };
 
 /// Unsent bytes past which a hub that stopped reading is dropped.
@@ -176,10 +177,24 @@ pub fn send_activity(state: &mut BotState) {
             (u.act_pending > 0).then(|| format!("a|{}|{}\n", u.uuid, u.act_pending))
         } else if i < nu + nm {
             let m = &state.mask_records[i - nu];
-            (m.act_pending > 0).then(|| format!("m|{}|{}|{}\n", m.uuid, m.mask, m.act_pending))
+            (m.act_pending > 0).then(|| {
+                format!(
+                    "m|{}|{}|{}\n",
+                    m.uuid,
+                    field_codec::escape(&m.mask),
+                    m.act_pending
+                )
+            })
         } else if i < total {
             let b = &state.cfg_bans[i - nu - nm];
-            (b.act_pending > 0).then(|| format!("B|{}|{}|{}\n", b.chan, b.mask, b.act_pending))
+            (b.act_pending > 0).then(|| {
+                format!(
+                    "B|{}|{}|{}\n",
+                    field_codec::escape(&b.chan),
+                    field_codec::escape(&b.mask),
+                    b.act_pending
+                )
+            })
         } else {
             None
         };
@@ -347,6 +362,19 @@ pub fn sync_hostmask(state: &mut BotState) {
     if state.actual_hostname.is_empty() || !link_ready(state) {
         return;
     }
+    // 2.5.5 F1: a server that has not passed the NETWORK= check could hand us
+    // any mask (a relay's), and the mesh would trust it for us.
+    if !pool::netcheck_passed(state) {
+        state.own_mask_held = true;
+        logm!(
+            state,
+            L_DEBUG,
+            "[DEBUG] Hostmask {} held until the network check passes\n",
+            state.actual_hostname
+        );
+        return;
+    }
+    state.own_mask_held = false;
     logm!(
         state,
         L_DEBUG,
@@ -1197,7 +1225,7 @@ pub fn push_delta(state: &mut BotState, key: &str, value: &str, ts: i64) -> bool
 fn chan_line(c: &crate::state::Chan) -> String {
     format!(
         "c|{}|{}|{}|{}|{}\n",
-        c.name,
+        field_codec::escape(&c.name),
         c.ckey,
         c.modes as i32,
         if c.is_managed { "add" } else { "del" },
@@ -1299,85 +1327,33 @@ pub fn generate_config_payload(state: &BotState) -> String {
     // BOT_PROTO_USER_FLAGS.  The ts field is unused.
     add(format!("v|{}|{}\n", BOT_PROTO_VERSION, 1));
     // Stable timestamps: now() here would make every push look new.
-    if !state.actual_hostname.is_empty() && state.actual_hostname_ts > 0 {
+    // (2.5.5 F1: never before the NETWORK= check passed)
+    if !state.actual_hostname.is_empty()
+        && state.actual_hostname_ts > 0
+        && pool::netcheck_passed(state)
+    {
         add(format!(
             "h|{}|{}\n",
-            state.actual_hostname, state.actual_hostname_ts
+            field_codec::escape(&state.actual_hostname),
+            state.actual_hostname_ts
         ));
     }
     if !state.current_nick.is_empty() && state.current_nick_ts > 0 {
         add(format!(
             "n|{}|{}\n",
-            state.current_nick, state.current_nick_ts
+            field_codec::escape(&state.current_nick),
+            state.current_nick_ts
         ));
     }
     add(hublist_line(state));
     out
 }
 
-/// +bitch (D12) on CMD_OP_GRANT: the hub's op for a bot (OP_FORWARD) or an
-/// old-style fan-out is refused for a nick that may not hold ops here, as
-/// chan_elect_do refuses it.  A nick not in our roster is not vouched for
-/// (fail closed).
-fn op_grant_bitch_refuses(state: &mut BotState, ci: usize, nick: &str) -> bool {
-    if !chanlive::bitch(state, ci) {
-        return false;
-    }
-    let (found, authorised) = chanlive::member_authorised(state, ci, nick);
-    if found && authorised {
-        return false;
-    }
-    let name = state.chans[ci].name.clone();
-    logm!(
-        state,
-        L_INFO,
-        "[HUB] Not granting ops to {} in {}: +bitch and {}\n",
-        nick,
-        name,
-        if found {
-            "not authorised"
-        } else {
-            "not in my roster"
-        }
-    );
-    true
-}
-
-/// Ask a bot for ops through the hub; false means fall back to PRIVMSG.
-/// Our own +o landed: grant the OP_GRANTs held while we had none, for nicks
-/// still in the channel and not opped.  Older than OP_GRANT_HOLD_SECS: dropped.
-pub fn grant_held_ops(state: &mut BotState, ci: usize) {
-    let t = now();
-    let held = std::mem::take(&mut state.chans[ci].op_grant_held);
-    for (nick, at) in held {
-        if t - at > OP_GRANT_HOLD_SECS {
-            continue;
-        }
-        let c = &state.chans[ci];
-        if c.roster
-            .iter()
-            .find(|r| irc_eq(&r.nick, &nick))
-            .is_some_and(|r| !r.is_op)
-            && !op_grant_bitch_refuses(state, ci, &nick)
-        {
-            let name = state.chans[ci].name.clone();
-            logm!(
-                state,
-                L_INFO,
-                "[HUB] Granting ops to {} in {} (held hub request)\n",
-                nick,
-                name
-            );
-            ircf!(state, "MODE {} +o {}\r\n", name, nick);
-        }
-    }
-}
-
 /// Whether a frame for bot `uuid` can travel through the hub mesh: the bot
 /// tree the hubs sent us shows that bot linked under a hub.  A bot shown
-/// disconnected, or missing, cannot be reached that way (every hub drops an
-/// OP_REQUEST or a relayed ~B2 for it as "not found locally"), so the caller
-/// goes over IRC instead.  No tree yet: assume the hub can.
+/// disconnected, or missing, cannot be reached that way (every hub drops a
+/// relayed ~B2 for it as "not found locally"), so the caller goes over IRC
+/// instead.  No tree yet: assume the hub can.
 pub fn bot_on_hub(state: &BotState, uuid: &str) -> bool {
     if uuid.is_empty() {
         return false;
@@ -1390,25 +1366,6 @@ pub fn bot_on_hub(state: &BotState, uuid: &str) -> bool {
         .iter()
         .find(|r| r.uuid == uuid)
         .is_some_and(|r| r.kind == 'b')
-}
-
-pub fn request_op(state: &mut BotState, target_uuid: &str, channel: &str) -> bool {
-    if !state.hub_connected
-        || !state.hub_authenticated
-        || state.hub.is_none()
-        || target_uuid == state.bot_uuid
-    {
-        return false;
-    }
-    let payload = trunc_string(&format!("{target_uuid}|{channel}"), 256);
-    logm!(
-        state,
-        L_INFO,
-        "[HUB] Requesting ops via hub: target={} chan={}\n",
-        crate::auth::who(state, 'b', target_uuid),
-        channel
-    );
-    send_frame(state, CMD_OP_REQUEST, payload.as_bytes())
 }
 
 /// Route a sealed "~B2 <b64>" to a bot by UUID; the hub forwards it
@@ -1438,18 +1395,14 @@ pub fn new_rid() -> Option<String> {
     crate::crypto::random_bytes(&mut rnd).then(|| rnd.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// kind|channel (an older hub: it reads the channel with %s, so a third
-/// field would become part of it), or kind|channel|rid, answered.  The hub
-/// resolves our nick and mask itself.
+/// kind|channel|rid: every hub the mesh admits answers the rid (2.5.5: the
+/// 2-field form is gone).  No rid: nothing is sent.  The hub resolves our
+/// nick and mask itself.
 pub fn send_chan_request(state: &mut BotState, kind: &str, channel: &str, rid: &str) -> bool {
-    if !state.hub_connected || !state.hub_authenticated || state.hub.is_none() {
+    if !state.hub_connected || !state.hub_authenticated || state.hub.is_none() || rid.is_empty() {
         return false;
     }
-    let payload = if rid.is_empty() {
-        format!("{kind}|{channel}")
-    } else {
-        format!("{kind}|{channel}|{rid}")
-    };
+    let payload = format!("{kind}|{}|{rid}", field_codec::escape(channel));
     if payload.len() >= MAX_CHAN + 16 + USER_CHAN_RID_MAX + 2
         || !send_frame(state, CMD_CHAN_REQUEST, payload.as_bytes())
     {
@@ -1478,7 +1431,10 @@ pub fn send_chan_reply(
     if !state.hub_connected || !state.hub_authenticated || state.hub.is_none() {
         return false;
     }
-    let payload = Zeroizing::new(format!("{request_id}|{kind}|{channel}|{status}|{data}"));
+    let payload = Zeroizing::new(format!(
+        "{request_id}|{kind}|{}|{status}|{data}",
+        field_codec::escape(channel)
+    ));
     if payload.len() >= MAX_CHAN + MAX_KEY + 96 {
         return false;
     }
@@ -1566,6 +1522,14 @@ pub fn push_config(state: &mut BotState) {
         return;
     }
     let payload = generate_config_payload(state);
+    // 2.5.5 F1: a mask the payload left out (check not passed) is held, so it
+    // goes out as a delta once the check passes (review I2).
+    if !state.actual_hostname.is_empty()
+        && state.actual_hostname_ts > 0
+        && !pool::netcheck_passed(state)
+    {
+        state.own_mask_held = true;
+    }
     if payload.is_empty() {
         logm!(state, L_DEBUG, "[HUB] No config to push\n");
         return;
@@ -1602,7 +1566,7 @@ pub fn push_channel(state: &mut BotState, ci: usize) {
         c.name.clone(),
         c.modes as i32,
     );
-    if send_frame(state, CMD_CONFIG_PUSH, payload.as_bytes()) {
+    if !payload.is_empty() && send_frame(state, CMD_CONFIG_PUSH, payload.as_bytes()) {
         state.chans[ci].enf_pending = false;
         logm!(
             state,
@@ -1745,7 +1709,7 @@ pub fn chan_event(
     lim.seen[slot].key = key;
     lim.seen[slot].when = t;
 
-    let out = format!("{chan}|{action}|{tgt}|{det}");
+    let out = format!("{}|{action}|{tgt}|{det}", field_codec::escape(chan));
     if out.len() >= MAX_CHAN + 16 + CHAN_EVENT_TARGET_MAX + CHAN_EVENT_DETAIL_MAX + 8 {
         return false;
     }
@@ -1760,7 +1724,12 @@ pub fn chan_event(
         let first = lim.window[lim.widx];
         if first == 0 || t - first >= CHAN_EVENT_WINDOW_SECS {
             let sd = format!("{} events suppressed", lim.suppressed);
-            let out = format!("{}|{}|*|{}", lim.sup_chan, lim.sup_action, sd);
+            let out = format!(
+                "{}|{}|*|{}",
+                field_codec::escape(&lim.sup_chan),
+                lim.sup_action,
+                sd
+            );
             if out.len() < MAX_CHAN + 16 + CHAN_EVENT_TARGET_MAX + CHAN_EVENT_DETAIL_MAX + 8 {
                 lim.window[lim.widx] = t;
                 lim.widx = (lim.widx + 1) % CHAN_EVENT_WINDOW_MAX;
@@ -1950,9 +1919,10 @@ fn parse_hub_chan(data: &str) -> Option<(String, String, u32, String, i64)> {
 }
 
 fn sync_channel_line(state: &mut BotState, data: &str) -> bool {
-    let Some((chan, key, modes, op, ts)) = parse_hub_chan(data) else {
+    let Some((mut chan, key, modes, op, ts)) = parse_hub_chan(data) else {
         return false;
     };
+    field_codec::unescape_inplace(&mut chan);
     let is_add = op == "add";
     let ci = channel::find(state, &chan);
     logm!(
@@ -2155,7 +2125,8 @@ fn sync_mask_line(state: &mut BotState, data: &str, saved: &[MaskRecord]) {
         return;
     }
     let uuid = trunc_string(f[0], UUID_BUF);
-    let mask = trunc_string(f[1], MAX_MASK_LEN);
+    let mut mask = trunc_string(f[1], MAX_MASK_LEN);
+    field_codec::unescape_inplace(&mut mask);
     let act = trunc_string(f[2], 8);
     let (last_used, ts) = (atoll(f[3]), atoll(f[4]));
     let is_active = act.starts_with("add");
@@ -2671,13 +2642,36 @@ fn chan_elect_do(state: &mut BotState, payload: &str) {
         ],
     );
     // A `mode` job carries no requester / nick: eid|mode|channel is enough.
+    // Any other job names who asked (ADMIN, a bot's or a user's uuid); an
+    // empty requester is refused by name, never run (2.5.5 D5).
+    if r.len() == 3
+        && r[1].s() != "mode"
+        && payload
+            .split('|')
+            .nth(3)
+            .is_some_and(|f| f.split(['\r', '\n']).next().unwrap_or("").is_empty())
+    {
+        logm!(
+            state,
+            L_INFO,
+            "[CHANREQ] CHAN_DO {} for {} with no requester: refused\n",
+            r[1].s(),
+            field_codec::unescape(r[2].s())
+        );
+        let id = r[0].s().to_string();
+        chan_done_send(state, &id, false, "refused");
+        return;
+    }
     if r.len() < 3 || (r.len() < 4 && r.get(1).map(|k| k.s()) != Some("mode")) {
         logm!(state, L_INFO, "[CHANREQ] Malformed CHAN_DO\n");
         return;
     }
-    let (id, kind, chan) = (r[0].s(), r[1].s(), r[2].s());
-    let nick = r.get(4).map_or("", |c| c.s());
-    let mask = r.get(5).map_or("", |c| c.s());
+    // names travel escaped (plan H3)
+    let (id, kind) = (r[0].s(), r[1].s());
+    let chan = field_codec::unescape(r[2].s());
+    let nick = field_codec::unescape(r.get(4).map_or("", |c| c.s()));
+    let mask = field_codec::unescape(r.get(5).map_or("", |c| c.s()));
+    let (chan, nick, mask) = (&*chan, &*nick, &*mask);
     if let Some(why) = chan_elect_cannot(state, kind, chan) {
         chan_done_send(state, id, false, why);
         return;
@@ -2887,7 +2881,12 @@ pub fn send_user_chan_request(
     let Some(rid) = new_rid() else {
         return false;
     };
-    let payload = format!("{rid}|{kind}|{chan}|{user_uuid}|{nick}|{mask}");
+    let payload = format!(
+        "{rid}|{kind}|{}|{user_uuid}|{}|{}",
+        field_codec::escape(chan),
+        field_codec::escape(nick),
+        field_codec::escape(mask)
+    );
     if payload.len() >= MAX_BUFFER {
         return false;
     }
@@ -3083,88 +3082,6 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
                 "[HUB] Rejected CMD_BOT_KEY_UPDATE: per-bot independent keys; private keys do not cross the wire.\n"
             );
         }
-        CMD_OP_GRANT => {
-            // requester_hostmask|channel
-            let r = sscanf(payload, &[Fmt::Set(255, P), Fmt::Lit("|"), Fmt::Word(64)]);
-            if r.len() != 2 {
-                logm!(state, L_INFO, "[HUB] Invalid OP_GRANT payload\n");
-                return;
-            }
-            let (hostmask, chan) = (r[0].s(), r[1].s());
-            // Nick from the hostmask (nick!user@host).  One that does not fit
-            // is refused: cut to the buffer it named someone else, who got
-            // the +o.
-            let nick = hostmask.split('!').next().unwrap_or("").to_string();
-            if nick.is_empty() || nick.len() >= MAX_MEMBER_NICK {
-                logm!(
-                    state,
-                    L_INFO,
-                    "[HUB] OP_GRANT nick does not fit — ignored\n"
-                );
-                return;
-            }
-            match channel::find(state, chan) {
-                Some(ci) if state.chans[ci].status == ChanStatus::In => {
-                    if op_grant_bitch_refuses(state, ci, &nick) {
-                        // logged; not held either
-                    } else if state.chans[ci].i_am_opped {
-                        logm!(
-                            state,
-                            L_INFO,
-                            "[HUB] Granting ops to {} in {} (hub request)\n",
-                            nick,
-                            chan
-                        );
-                        ircf!(state, "MODE {} +o {}\r\n", chan, nick);
-                    } else {
-                        // Asked before our own +o arrived: hold it for that +o.
-                        let t = now();
-                        let held = &mut state.chans[ci].op_grant_held;
-                        held.retain(|(n, at)| t - *at <= OP_GRANT_HOLD_SECS && !irc_eq(n, &nick));
-                        if held.len() < OP_GRANT_HOLD_MAX {
-                            held.push((nick.clone(), t));
-                            logm!(
-                                state,
-                                L_INFO,
-                                "[HUB] Not opped in {} yet; holding the op for {} until I am\n",
-                                chan,
-                                nick
-                            );
-                        } else {
-                            logm!(
-                                state,
-                                L_INFO,
-                                "[HUB] Cannot grant ops to {} in {} - I'm not opped\n",
-                                nick,
-                                chan
-                            );
-                        }
-                    }
-                }
-                _ => logm!(
-                    state,
-                    L_INFO,
-                    "[HUB] Cannot grant ops - not in channel {}\n",
-                    chan
-                ),
-            }
-        }
-        CMD_OP_FAILED => {
-            logm!(state, L_INFO, "[HUB] Op request failed: {}\n", payload);
-            // Clear pending so the channel manager retries in ~30 s.
-            let t = now() - 30;
-            for c in state.chans.iter_mut().filter(|c| c.op_request_pending) {
-                c.op_request_pending = false;
-                c.last_op_request_time = t;
-            }
-            // the old path (an older hub) said no: ask over IRC now
-            for ci in 0..state.chans.len() {
-                let c = &state.chans[ci];
-                if c.own_sent[OWN_REQ_OP] != 0 && c.own_rid[OWN_REQ_OP].is_empty() {
-                    channel::own_failback(state, ci, OWN_REQ_OP, "the hub's op request failed");
-                }
-            }
-        }
         CMD_CHAN_PROBE => {
             // eid|kind|channel -- could we do this right now?  Answered at
             // once from our own channel state; the hub hands the action to
@@ -3181,8 +3098,9 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
                 ],
             );
             if r.len() == 3 {
-                let (id, kind, chan) = (r[0].s(), r[1].s(), r[2].s());
-                let why = chan_elect_cannot(state, kind, chan);
+                let (id, kind) = (r[0].s(), r[1].s());
+                let chan = field_codec::unescape(r[2].s());
+                let why = chan_elect_cannot(state, kind, &chan);
                 let ack = format!("{id}|{}|{}", u8::from(why.is_none()), why.unwrap_or(""));
                 if ack.len() < 160 {
                     send_frame(state, CMD_CHAN_PROBE_ACK, ack.as_bytes());
@@ -3193,49 +3111,6 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
             // eid|kind|channel|requester|nick|hostmask -- we were picked.
             if !payload.is_empty() {
                 chan_elect_do(state, payload);
-            }
-        }
-        CMD_CHAN_ACTION => {
-            // id|kind|channel|requester_uuid|nick|hostmask -- all past the
-            // kind filled in by the hub from its own records.
-            let r = sscanf(
-                payload,
-                &[
-                    Fmt::Set(63, P),
-                    Fmt::Lit("|"),
-                    Fmt::Set(15, P),
-                    Fmt::Lit("|"),
-                    Fmt::Set(64, P),
-                    Fmt::Lit("|"),
-                    Fmt::Set(63, P),
-                    Fmt::Lit("|"),
-                    Fmt::Set(MAX_MEMBER_NICK - 1, P),
-                    Fmt::Lit("|"),
-                    Fmt::Set(255, P),
-                ],
-            );
-            // a nick that does not fit is refused, never cut to someone else's
-            let nick_fits = payload
-                .split('|')
-                .nth(4)
-                .is_none_or(|f| f.split(['\r', '\n']).next().unwrap_or("").len() < MAX_MEMBER_NICK);
-            if r.len() < 4 || (r.len() >= 5 && !nick_fits) {
-                logm!(state, L_INFO, "[CHANREQ] Malformed CHAN_ACTION\n");
-                return;
-            }
-            let (id, kind, chan) = (r[0].s(), r[1].s(), r[2].s());
-            let nick = r.get(4).map_or("", |c| c.s());
-            let mask = r.get(5).map_or("", |c| c.s());
-            match ChanReq::from_token(kind) {
-                Some(k) => {
-                    channel::access_service(state, id, k, chan, Some(nick), Some(mask), None)
-                }
-                None => logm!(
-                    state,
-                    L_DEBUG,
-                    "[DEBUG] [CHANREQ] Unknown action kind '{}'\n",
-                    kind
-                ),
             }
         }
         CMD_CHAN_REPLY => {
@@ -3254,7 +3129,9 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
                 ],
             );
             if r.len() == 4 {
-                let (kind, chan, status) = (r[1].s(), r[2].s(), r[3].s());
+                let (kind, status) = (r[1].s(), r[3].s());
+                let chan = field_codec::unescape(r[2].s());
+                let chan = &*chan;
                 let data = payload.splitn(5, '|').nth(4).unwrap_or("");
                 if ChanReq::from_token(kind) == Some(ChanReq::Key) && status == "ok" {
                     channel::access_accept_key(state, chan, data);
@@ -3388,6 +3265,11 @@ pub fn connect(state: &mut BotState) {
         return;
     };
     let (host, port) = (&hub_original[..colon], &hub_original[colon + 1..]);
+    // 2.5.5 H4: "[v6]:port" -- the resolver takes the address without brackets.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
     let addrs = match net::resolve(host, port) {
         Ok(a) => a,
         Err(e) => {

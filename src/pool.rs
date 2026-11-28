@@ -216,11 +216,11 @@ fn idle_text(state: &BotState) -> String {
 
 /// Rebuild server_list from the pool or the local list, keeping holds and
 /// the live slot; logs once when a hub-managed bot has nothing to dial.
-/// A 2.5.3 bot's first start on 2.5.4 (and any hub-managed bot that has
-/// never held a pool entry): it dials its own s| list until a hub sends S|
-/// lines, so a hub it cannot reach never keeps it off IRC.  Any S| at all, a
-/// tombstone included (an admin's server del ... force), ends it for good.
-/// Legacy: 2.5.5 drops it with the s| purge.
+/// A hub-managed bot that has never held a pool entry (a standalone bot just
+/// given +hub, a hand-made .cnf): it dials its own s| list until a hub sends
+/// S| lines, so a hub it cannot reach never keeps it off IRC (pool plan Q2).
+/// Any S| at all, a tombstone included (an admin's server del ... force),
+/// ends it for good.
 pub fn local_fallback(state: &BotState) -> bool {
     !state.hubs.is_empty() && state.pool.is_empty() && !state.local_servers.is_empty()
 }
@@ -233,7 +233,12 @@ pub fn servers_rebuild(state: &mut BotState) {
     let old_block: Vec<ServerBlock> = state.server_blocks.iter().take(old_n).cloned().collect();
     // The live link's slot: registered, or still dialing / registering (an R|
     // order can land then, and the slot must survive it).
-    let live_old = if state.status & S_CONNECTED != 0 || state.irc.is_some() {
+    // 2.5.5: a dial in flight too (no `irc` yet): a pool landing then left
+    // the link with no slot for good (nightly 2026-11-27).
+    let live_old = if state.status & S_CONNECTED != 0
+        || state.irc.is_some()
+        || crate::irc_client::dialing(state)
+    {
         state.irc_server_idx
     } else {
         None
@@ -323,6 +328,13 @@ pub fn servers_rebuild(state: &mut BotState) {
     {
         state.irc_link_entry = u;
         link_send(state);
+        // 2.5.5 A2: the NETWORK= check ran against the local slot, which has
+        // no entry to report on, so the hub never heard an `ok` and never
+        // learned the name.  Decide again for the entry (a check still
+        // running reports on it when it ends).
+        if state.net_check == 2 && state.status & S_CONNECTED != 0 {
+            netcheck_recheck(state);
+        }
     }
 
     let connected = state.status & S_CONNECTED != 0;
@@ -383,24 +395,40 @@ pub fn unlisted(state: &BotState, max: usize) -> Vec<usize> {
 
 // ---- migration and going hubless -----------------------------------------
 
-/// After a hub config: the one-time migration of local s| into the pool.
-pub fn after_hub_config(state: &mut BotState) {
-    // pool_hub_seen, not pool_known: the cached pool proves nothing about this
-    // link, and a 2.5.3 hub would read an S| push as a phantom bot.
-    if !state.pool_hub_seen || state.pool_migrated || !state.hub_authenticated {
+/// 2.5.5 E1: a hub-managed bot whose offer went out (P|1) and that holds a
+/// live S| dials the pool only, so its s| lines are dead weight: drop them.
+/// Going hubless rebuilds s| from the pool (go_hubless).
+fn purge_local(state: &mut BotState) {
+    if state.hubs.is_empty() || !state.pool_migrated || state.local_servers.is_empty() {
         return;
     }
+    if !state.pool.iter().any(|e| !e.s.deleted) {
+        return;
+    }
+    let n = state.local_servers.len();
+    state.local_servers.clear();
+    logm!(
+        state,
+        L_INFO,
+        "[POOL] Dialing the hub's pool: dropped {} local server{} (s|)\n",
+        n,
+        if n == 1 { "" } else { "s" }
+    );
+    config::write_local_with_state_pass(state);
+}
+
+/// The local s| offer of a bot that has just met a pool hub (pool_hub_seen:
+/// an N| on this link): a standalone bot given +hub, or one back from being
+/// hubless.  Once per P|1.  Under opt 'h' the hub logs the hosts and takes
+/// none (2.5.5 A1, D6).
+fn offer_local(state: &mut BotState) -> bool {
     state.pool_migrated = true;
     if state.local_servers.is_empty() {
         config::write_local_with_state_pass(state);
-        return;
+        return true;
     }
     // Every local s| as an S| add stamped 0: it loses to anything a hub holds,
     // a deleted server above all (plan D15); the hub stamps an unknown one.
-    // Offered under opt 'h' too: the hub takes a bot's migration once, for
-    // POOL_MIGRATE_WINDOW (irchub hub.h), so an opt-h net does not roll onto
-    // an empty pool.  The local s| lines stay (dormant) for a 2.5.3 failback;
-    // 2.5.5 purges them and ends the opt 'h' exception.
     let cap = MAX_SERVERS * POOL_S_LINE_MAX;
     let mut lines = String::new();
     let mut sent = 0;
@@ -412,7 +440,7 @@ pub fn after_hub_config(state: &mut BotState) {
             logm!(
                 state,
                 L_INFO,
-                "[POOL] Local server '{}' is not a valid host[:port]; not migrated\n",
+                "[POOL] Local server '{}' is not a valid host[:port]; not offered\n",
                 ls
             );
             continue;
@@ -453,7 +481,7 @@ pub fn after_hub_config(state: &mut BotState) {
         // a cut after '\n' is on a char boundary (ASCII byte)
         if n == 0 || !hub_client::push_lines(state, &lines[at..at + n]) {
             state.pool_migrated = false; // the next config tries again
-            return;
+            return false;
         }
         at += n;
     }
@@ -465,6 +493,21 @@ pub fn after_hub_config(state: &mut BotState) {
         if sent == 1 { "" } else { "s" }
     );
     config::write_local_with_state_pass(state);
+    true
+}
+
+/// After a hub config: the one-time offer of local s| to the pool, then the
+/// purge of them once the hub's pool is live.
+pub fn after_hub_config(state: &mut BotState) {
+    // pool_hub_seen, not pool_known: the cached pool proves nothing about this
+    // link.
+    if !state.pool_hub_seen || !state.hub_authenticated {
+        return;
+    }
+    if !state.pool_migrated && !offer_local(state) {
+        return;
+    }
+    purge_local(state);
 }
 
 /// The last hub was removed: the usable pool becomes the local s| list.
@@ -675,14 +718,30 @@ fn netcheck_report(state: &mut BotState, kind: &str) {
     let Some(i) = entry_of_slot(state, state.irc_server_idx) else {
         return;
     };
+    let mut srv = state.actual_server_name.clone();
+    if !server_name_ok(&srv) {
+        logm!(
+            state,
+            L_INFO,
+            "[POOL] Server name '{}' is not a host name: reported without it\n",
+            trunc(&srv, 64)
+        );
+        srv.clear();
+    }
     let payload = format!(
         "{}|{}|{}|{}",
-        state.pool[i].s.uuid,
-        kind,
-        state.isup.network,
-        trunc(&state.actual_server_name, 256)
+        state.pool[i].s.uuid, kind, state.isup.network, srv
     );
     hub_client::send_server_report(state, &payload);
+}
+
+/// The server's own 004 name as a report field: a hostname's bytes only
+/// ([A-Za-z0-9.-_]), never a '|' or ',' that would shift the hub's fields
+/// (2.5.5 A3).  Anything else is sent empty (the hub shows the entry's host).
+fn server_name_ok(s: &str) -> bool {
+    s.len() <= 255
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
 }
 
 // ---- the link proof --------------------------------------------------------
@@ -784,7 +843,7 @@ pub fn netproof_probe(state: &mut BotState, from_nick: &str, nonce: &str) {
         return;
     }
     let t = now();
-    state.netprobe_pend.retain(|(_, _, until)| t <= *until);
+    state.netprobe_pend.retain(|(_, _, until, _)| t <= *until);
     if state.netprobe_pend.len() >= NETPROOF_PEND {
         return; // busy: the prober asks others too
     }
@@ -792,28 +851,65 @@ pub fn netproof_probe(state: &mut BotState, from_nick: &str, nonce: &str) {
         nonce.to_string(),
         crate::cstr::trunc_string(from_nick, MAX_NICK),
         t + NETPROOF_WAIT,
+        String::new(),
     ));
     ircf!(state, "WHOIS {}\r\n", from_nick);
 }
 
+/// 311 RPL_WHOISUSER while answering a link probe: the prober's ident@host.
+pub fn netproof_whois_user(state: &mut BotState, nick: &str, user: &str, host: &str) {
+    for p in state.netprobe_pend.iter_mut() {
+        if p.2 == 0 || !crate::cstr::irc_eq(&p.1, nick) {
+            continue;
+        }
+        let seen = format!("{user}@{host}");
+        if seen.len() >= MAX_MASK_LEN {
+            continue;
+        }
+        // one token, no control bytes: it goes into a ~B2 line
+        if seen.bytes().all(|c| c > 0x20 && c != 0x7f) {
+            p.3 = seen;
+        }
+    }
+}
+
 /// 312 RPL_WHOISSERVER: answer a pending probe with the server we see.
 pub fn netproof_whois_server(state: &mut BotState, nick: &str, server: &str) {
-    let mine: Vec<String> = state
+    let mine: Vec<(String, String)> = state
         .netprobe_pend
         .iter()
-        .filter(|(_, p, until)| *until != 0 && crate::cstr::irc_eq(p, nick))
-        .map(|(n, _, _)| n.clone())
+        .filter(|(_, p, until, _)| *until != 0 && crate::cstr::irc_eq(p, nick))
+        .map(|(n, _, _, seen)| (n.clone(), seen.clone()))
         .collect();
     state
         .netprobe_pend
-        .retain(|(_, p, _)| !crate::cstr::irc_eq(p, nick));
-    for nonce in mine {
-        crate::bot_comms::send_command_irc(state, nick, &format!("NETPROBE-OK {nonce} {server}"));
+        .retain(|(_, p, _, _)| !crate::cstr::irc_eq(p, nick));
+    // 2.5.5 F1: our own server and the ident@host we see it on, so the prober
+    // (and its hub's log) can tell a relayed probe from a real one.
+    let own = if server_name_ok(&state.actual_server_name) {
+        state.actual_server_name.clone()
+    } else {
+        "?".to_string()
+    };
+    for (nonce, seen) in mine {
+        let seen = if seen.is_empty() { "?" } else { seen.as_str() };
+        crate::bot_comms::send_command_irc(
+            state,
+            nick,
+            &format!("NETPROBE-OK {nonce} {server} {own} {seen}"),
+        );
     }
 }
 
 /// A peer's answer: our own server, seen from a verified one, is the proof.
-pub fn netproof_ok(state: &mut BotState, nonce: &str, server: Option<&str>, by: &str) {
+pub fn netproof_ok(
+    state: &mut BotState,
+    nonce: &str,
+    server: Option<&str>,
+    by: &str,
+    by_server: Option<&str>,
+    seen: Option<&str>,
+) {
     if state.net_check != 3 || !nonce_ok(nonce) || nonce != state.netproof_nonce {
         return;
     }
@@ -838,13 +934,18 @@ pub fn netproof_ok(state: &mut BotState, nonce: &str, server: Option<&str>, by: 
     logm!(
         state,
         L_INFO,
-        "[POOL] {} says NETWORK={}; linked to {} (proven by {}): using it\n",
+        "[POOL] {} says NETWORK={}; linked to {} (proven by {} on {}, who sees me as {}): using it\n",
         mine,
         net,
         expected,
-        by
+        by,
+        by_server.filter(|s| !s.is_empty()).unwrap_or("?"),
+        seen.filter(|s| !s.is_empty()).unwrap_or("?")
     );
     netcheck_report(state, "linked");
+    if state.own_mask_held {
+        hub_client::sync_hostmask(state);
+    }
 }
 
 fn netcheck_decide(state: &mut BotState) {
@@ -872,6 +973,9 @@ fn netcheck_decide(state: &mut BotState) {
         if !net.is_empty() {
             netcheck_report(state, "ok");
         }
+        if state.own_mask_held {
+            hub_client::sync_hostmask(state);
+        }
         return;
     }
     // The wrong network, or none named once one is known: prove the link
@@ -880,6 +984,11 @@ fn netcheck_decide(state: &mut BotState) {
         return;
     }
     netcheck_hold(state);
+}
+
+/// Decide the NETWORK= check again (the live link just mapped to a pool entry).
+pub fn netcheck_recheck(state: &mut BotState) {
+    netcheck_decide(state);
 }
 
 /// Off this server for WRONGNET_HOLD: its NETWORK= is not ours, unproven.

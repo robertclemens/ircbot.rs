@@ -15,7 +15,7 @@ use crate::state::{
     BotState, Chan, ChanReq, ChanStatus, M_I, M_K, OWN_REQ_OP, OWN_REQ_SLOTS, OWN_REQ_WAIT_CHAN,
     OWN_REQ_WAIT_OP, S_AUTHED, UnbanJob,
 };
-use crate::{bot_comms, config, hub_client, ircf, logm};
+use crate::{bot_comms, config, field_codec, hub_client, ircf, logm};
 
 /// channel_add(): None if the channel is already listed.
 pub fn add(state: &mut BotState, name: &str) -> Option<usize> {
@@ -227,9 +227,9 @@ fn chan_state_token(state: &mut BotState, ci: usize) -> String {
                 _ => "",
             }
         };
-        return format!("{mark}{}", c.name);
+        return format!("{mark}{}", field_codec::escape(&c.name));
     }
-    let name = c.name.clone();
+    let name = field_codec::escape(&c.name).into_owned();
     let (disabled, why) = (c.join_disabled, c.out_why.clone());
     let why = if state.status & S_AUTHED == 0 {
         "noirc".to_string()
@@ -457,12 +457,9 @@ pub fn access_request(state: &mut BotState, ci: usize, kind: ChanReq) -> bool {
         return false;
     }
     let name = c.name.clone();
-    // A 2.5.4 hub (it sent an N|) answers; an older one gets no third field.
-    let rid = if state.pool_hub_seen {
-        hub_client::new_rid().unwrap_or_default()
-    } else {
-        String::new()
-    };
+    // Every request carries a rid the hub answers (2.5.5 D1); a RAND failure
+    // sends nothing and the ~B2 failback runs.
+    let rid = hub_client::new_rid().unwrap_or_default();
     let mut sent = hub_client::send_chan_request(state, kind.token(), &name, &rid);
     if sent {
         if let Some(c) = state.chans.get_mut(ci) {
@@ -638,22 +635,14 @@ pub fn own_tick(state: &mut BotState) {
             if now - c.own_sent[s] < wait {
                 continue;
             }
-            let why = if c.own_rid[s].is_empty() {
-                "no result through an older hub"
-            } else {
-                "no answer from the hub"
-            };
-            own_failback(state, ci, s, why);
+            own_failback(state, ci, s, "no answer from the hub");
         }
     }
 }
 
-/// Our own op through the hub's election (a 2.5.4 hub).  False: not sent
-/// (no such hub link) -- the caller takes the older path.
+/// Our own op through the hub's election.  False: not sent (no hub link, or
+/// no rid) -- the caller asks over IRC.
 pub fn own_op_request(state: &mut BotState, ci: usize) -> bool {
-    if !state.pool_hub_seen {
-        return false;
-    }
     let Some(rid) = hub_client::new_rid() else {
         return false;
     };
@@ -1119,7 +1108,7 @@ pub fn learned_ingest(state: &mut BotState, body: &str) -> bool {
         return false;
     }
     // never existence: only for a channel managed here
-    let Some(ci) = find(state, f[0]) else {
+    let Some(ci) = find(state, &field_codec::unescape(f[0])) else {
         return false;
     };
     let c = &mut state.chans[ci];
@@ -1136,7 +1125,18 @@ pub fn learned_ingest(state: &mut BotState, body: &str) -> bool {
     true
 }
 
-/// chan_format_l(): the K| line.
+/// chan_format_l(): the K| line; "" when it overflows the K| buffer
+/// (an escaped name can be three times its raw length).
 pub fn format_k(c: &Chan) -> String {
-    format!("K|{}|{}|{}|{}\n", c.name, c.lkey, c.modes, c.l_ts)
+    let l = format!(
+        "K|{}|{}|{}|{}\n",
+        field_codec::escape(&c.name),
+        c.lkey,
+        c.modes,
+        c.l_ts
+    );
+    if l.len() >= MAX_CHAN + MAX_KEY + 48 {
+        return String::new();
+    }
+    l
 }

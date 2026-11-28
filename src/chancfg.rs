@@ -21,7 +21,7 @@ use crate::state::{
     BotState, CS_COUNT, CfgBan, Chan, ChanSettings, CsetId, FL_CHAN_COUNT, FL_COUNT, FloodKind,
     FloodSpec, lww_accepts, lww_next_ts,
 };
-use crate::{channel, hub_client, logm};
+use crate::{channel, field_codec, hub_client, logm};
 
 struct CsetDef {
     name: &'static str,
@@ -286,13 +286,14 @@ pub fn apply_c_line(state: &mut BotState, data: &str) -> bool {
     {
         return false;
     }
-    let ci = match channel::find(state, f[0]) {
+    let name = field_codec::unescape(f[0]);
+    let ci = match channel::find(state, &name) {
         Some(ci) => ci,
         None => {
             if !add {
                 return false; // a delete for a channel we never heard of
             }
-            let Some(ci) = channel::add(state, f[0]) else {
+            let Some(ci) = channel::add(state, &name) else {
                 return false;
             };
             // Settings before the channel record: held unmanaged (never
@@ -324,7 +325,7 @@ pub fn format_c_line(c: &Chan) -> Option<String> {
     }
     let l = format!(
         "C|{}|{}|{}|{}|{}\n",
-        c.name,
+        field_codec::escape(&c.name),
         c.cfg_modes,
         c.cfg_settings,
         if c.cfg_active { "add" } else { "del" },
@@ -526,10 +527,10 @@ pub fn apply_b_line(state: &mut BotState, data: &str) -> bool {
         return false;
     }
     let b = CfgBan {
-        chan: f[0].to_string(),
-        mask: f[1].to_string(),
+        chan: field_codec::unescape(f[0]).into_owned(),
+        mask: field_codec::unescape(f[1]).into_owned(),
         flags: f[3].to_string(),
-        setter: f[4].to_string(),
+        setter: field_codec::unescape(f[4]).into_owned(),
         reason: f[5].to_string(),
         expires,
         ts,
@@ -567,11 +568,11 @@ pub fn ban_mark_used(state: &mut BotState, chan: &str, mask: &str, t: i64) {
 pub fn format_b_line(b: &CfgBan) -> Option<String> {
     let l = format!(
         "B|{}|{}|{}|{}|{}|{}|{}|{}\n",
-        b.chan,
-        b.mask,
+        field_codec::escape(&b.chan),
+        field_codec::escape(&b.mask),
         b.expires,
         b.flags,
-        b.setter,
+        field_codec::escape(&b.setter),
         b.reason,
         if b.active { "add" } else { "del" },
         b.ts
@@ -738,7 +739,13 @@ pub fn local_c(state: &mut BotState, ci: usize, modes: &str, settings: &str) -> 
         return false;
     };
     let ts = lww_next_ts(c.cfg_ts);
-    let data = format!("{}|{}|{}|add|{}", c.name, modes, settings, ts);
+    let data = format!(
+        "{}|{}|{}|add|{}",
+        field_codec::escape(&c.name),
+        modes,
+        settings,
+        ts
+    );
     if data.len() >= C_LINE_MAX + 2 || !apply_c_line(state, &data) {
         return false;
     }

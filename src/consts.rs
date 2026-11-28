@@ -12,7 +12,7 @@ pub const BOT_NAME: &str = "ircbot.rs by trojanman";
 /// made against.
 pub const BOT_VERSION: &str = match option_env!("IRCBOT_VERSION") {
     Some(v) => v,
-    None => "2.5.4",
+    None => "2.5.5",
 };
 pub const PASS_FILE: &str = ".ircbot.pass"; // machine-bound password file
 /// PBKDF2-HMAC-SHA256 rounds for the .ircbot.cnf and .ircbot.pass keys
@@ -61,10 +61,10 @@ pub const UPGRADE_WATCH_SECS: u32 = 20;
 /// channel it held ops in before, opped — at most this long (seconds), then
 /// it reports "ok" anyway with what is missing (bot.h UPGRADE_OPS_WAIT).
 pub const UPGRADE_OPS_WAIT: i64 = 180;
-/// The oldest upgrade target: anything below 2.5.3 cannot link with a 2.5.4
-/// hub (MESH_MIN_VERSION 2.5.3), and below 2.5.0 cannot read this config or
+/// The oldest upgrade target: anything below 2.5.4 cannot link with a 2.5.5
+/// hub (MESH_MIN_VERSION 2.5.4), and below 2.5.0 cannot read this config or
 /// pass file (PBKDF2 600k since 2.5.0; bot.h UPGRADE_TARGET_MIN).
-pub const UPGRADE_TARGET_MIN: &str = "2.5.3";
+pub const UPGRADE_TARGET_MIN: &str = "2.5.4";
 /// How long a staged build's `-selftest` may run before it is killed.
 pub const SELFTEST_TIMEOUT: u64 = 15;
 /// The release tree ROOT; one variant subdirectory below it holds that build's
@@ -157,8 +157,6 @@ pub const USER_ACCESS_MIGRATE_TS: i64 = 1;
 pub const MAX_CHAN: usize = 65; // buffer size incl. NUL: names up to 64 bytes
 pub const MAX_BUFFER: usize = 16384;
 pub const MAX_NICK: usize = 10; // 9 chars + NUL
-pub const OP_GRANT_HOLD_MAX: usize = 8; // OP_GRANTs held per channel until our own +o
-pub const OP_GRANT_HOLD_SECS: i64 = 15; // ...and for at most this long
 /// Other people's nicks (roster, flood tracking): the server's NICKLEN, which
 /// is 30 and more on today's networks, not this bot's own 9-character limit.
 pub const MAX_MEMBER_NICK: usize = 32;
@@ -302,9 +300,9 @@ pub const CMD_UPDATE_PUBKEY: u8 = 0x05;
 // in 2.5.3, the channel-request election does invites.  Never reuse the value.
 pub const CMD_BOT_KEY_UPDATE: u8 = 0x40;
 pub const CMD_BOT_DELTA: u8 = 0x45;
-pub const CMD_OP_REQUEST: u8 = 0x28;
-pub const CMD_OP_GRANT: u8 = 0x29;
-pub const CMD_OP_FAILED: u8 = 0x2A;
+// 0x28-0x2A (CMD_OP_REQUEST / _GRANT / _FAILED, and hub to hub 0x33-0x35) were
+// the pre-election op path; removed in 2.5.5 (the channel-request election
+// does own op).  Never reuse the values.  Mirrors irchub/hub.h.
 pub const CMD_BOT_RELAY: u8 = 0x50;
 pub const CMD_BOT_MSG: u8 = 0x51;
 pub const CMD_BOT_PRESENCE: u8 = 0x56;
@@ -328,13 +326,12 @@ pub const CMD_UPGRADE_STAGE: u8 = 0x88;
 /// Bot -> Hub: id|uuid|phase|code|note.
 pub const CMD_UPGRADE_PROGRESS: u8 = 0x89;
 pub const CMD_CHAN_REQUEST: u8 = 0x59;
-pub const CMD_CHAN_ACTION: u8 = 0x5A;
+// 0x5A (CMD_CHAN_ACTION, the old blind fan-out) is gone in 2.5.5; never reuse it.
 pub const CMD_CHAN_REPLY: u8 = 0x5B;
 // Channel-request election (irchub docs/plans/2026-10-07_chan_election_plan.md).
 // The hub asks whether we could do a channel request right now (PROBE; we
 // answer at once from our own state), then hands it to ONE bot that said yes
-// (DO), which reports back (DONE).  A hub that predates this never sends
-// PROBE and keeps using CMD_OP_GRANT / CMD_CHAN_ACTION.  Mirrors ircbot/bot.h.
+// (DO), which reports back (DONE).  Mirrors ircbot/bot.h.
 //   PROBE      hub->bot  eid|kind|channel
 //   PROBE_ACK  bot->hub  eid|1| or eid|0|reason
 //   DO         hub->bot  eid|kind|channel|requester|nick|hostmask

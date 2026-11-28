@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "ircbot"
-version = "2.5.4"
+version = "2.5.5"
 dependencies = [
  "aes",
  "aes-gcm",

@@ -233,7 +233,7 @@ pub fn format_uchan(r: &UchanRecord) -> String {
     format!(
         "uc|{}|{}|{}|{}\n",
         r.uuid,
-        r.chan,
+        crate::field_codec::escape(&r.chan),
         if r.is_active { "add" } else { "del" },
         r.timestamp
     )
@@ -259,7 +259,8 @@ pub fn ingest(state: &mut BotState, kind: char, body: &str, need_user: bool) -> 
         if f.len() != 4 || (f[2] != "add" && f[2] != "del") {
             return None;
         }
-        Some(uchan_put(state, f[0], f[1], f[2] == "add", atoll(f[3])))
+        let chan = crate::field_codec::unescape(f[1]);
+        Some(uchan_put(state, f[0], &chan, f[2] == "add", atoll(f[3])))
     }
 }
 

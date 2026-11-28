@@ -566,15 +566,10 @@ pub struct Chan {
     pub op_request_pending: bool,
     pub last_op_request_time: i64,
     pub op_request_retry_count: i32,
-    /// OP_GRANTs (nick, when) that came in before our own +o (a channel just
-    /// created, every bot joining at once): granted when the +o lands,
-    /// dropped after OP_GRANT_HOLD_SECS.  Without it the asker waits out its
-    /// 60 s timeout.  At most OP_GRANT_HOLD_MAX.
-    pub op_grant_held: Vec<(String, i64)>,
     pub last_access_request: [i64; CHAN_REQ_KIND_COUNT],
     pub access_retry_count: [i32; CHAN_REQ_KIND_COUNT],
-    /// Our own requests in flight (OWN_REQ_*): the rid the hub answers (""
-    /// on an older hub, which never does) and when it went; 0 = none.
+    /// Our own requests in flight (OWN_REQ_*): the rid the hub answers
+    /// and when it went; 0 = none.
     pub own_rid: [String; OWN_REQ_SLOTS],
     pub own_sent: [i64; OWN_REQ_SLOTS],
     /// C| record (modes.md section 2): the stored modes string, the raw
@@ -742,6 +737,10 @@ pub struct HubEntry {
     pub addr: String,
     pub ed_pub: [u8; 32],
     pub ed_pub_set: bool,
+    /// The whole 64-byte public key (ed_pub || x_pub) when the bot was given
+    /// the 88-char form: kept only so h| is written back in the form every hub
+    /// tool prints.  The handshake uses ed_pub alone.
+    pub pub64: Option<[u8; HUB_KEY_RAW_LEN]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -920,8 +919,12 @@ pub struct BotState {
     /// The link proof (net_check 3 = proving): our nonce and deadline.
     pub netproof_nonce: String,
     pub netproof_deadline: i64,
-    /// Probes this bot answers for others: (nonce, prober nick, until).
-    pub netprobe_pend: Vec<(String, String, i64)>,
+    /// Probes this bot answers for others: (nonce, prober nick, until, seen =
+    /// the prober's ident@host in our 311, told back; 2.5.5 F1).
+    pub netprobe_pend: Vec<(String, String, i64, String)>,
+    /// 2.5.5 F1: our own mask is published (h| / delta) only once this link's
+    /// NETWORK= check passed; one held before that goes out when it does.
+    pub own_mask_held: bool,
     pub actual_hostname: String,
     pub actual_hostname_ts: i64,
     /// The join gate (JOIN_GATE_*): this IRC session's state, and the hub's
@@ -1188,6 +1191,7 @@ impl BotState {
             netproof_nonce: String::new(),
             netproof_deadline: 0,
             netprobe_pend: Vec::new(),
+            own_mask_held: false,
             actual_server_name: String::new(),
             actual_hostname: String::new(),
             actual_hostname_ts: 0,
@@ -1377,8 +1381,12 @@ pub fn opt_accepts(in_ts: i64, in_flags: &str, cur_ts: i64, cur_flags: &str) -> 
     in_ts > cur_ts || (in_ts == cur_ts && in_flags.as_bytes() > cur_flags.as_bytes())
 }
 
+/// 1..MAX_NICK-1 bytes, and so is its escaped record form: '|' travels as
+/// %7C (field_codec, plan H3), so each one costs two more bytes there.
 pub fn is_valid_bot_nick(nick: &str) -> bool {
-    !nick.is_empty() && nick.len() < MAX_NICK && !nick.contains('|')
+    // As IRC shows it; in records a '|' travels as %7C and every reader
+    // decodes before it lands in a MAX_NICK buffer (plan H3).
+    !nick.is_empty() && nick.len() < MAX_NICK
 }
 
 /// A nick every ircd accepts (RFC 2812), within is_valid_bot_nick's length.
@@ -1388,7 +1396,7 @@ pub fn is_rfc_nick(nick: &str) -> bool {
     }
     nick.bytes().enumerate().all(|(i, c)| {
         let letter = c.is_ascii_alphabetic();
-        let special = b"[]\\`_^{}".contains(&c);
+        let special = b"[]\\`_^{}|".contains(&c);
         let later = c.is_ascii_digit() || c == b'-';
         letter || special || (later && i != 0)
     })
@@ -1409,7 +1417,13 @@ mod tests {
         assert!(is_rfc_nick("[x]-y"));
         assert!(!is_rfc_nick("1bot"));
         assert!(!is_rfc_nick("-bot"));
-        assert!(!is_rfc_nick("bot|x"));
+        assert!(is_rfc_nick("bot|x"));
+        assert!(is_rfc_nick("|ab"));
+        assert!(is_valid_bot_nick("abc|d"));
+        assert!(is_valid_bot_nick("tnbot|abc")); // 9 as IRC shows it
+        assert!(is_valid_bot_nick("|||||||||"));
+        assert!(!is_valid_bot_nick("abcdefghij")); // 10
+        assert!(is_valid_bot_nick("||||"));
         assert!(!is_rfc_nick("abcdefghij"));
     }
 

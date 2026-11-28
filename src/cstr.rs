@@ -269,30 +269,6 @@ impl<'a> Scan<'a> {
         self.pos += used;
         Some(v)
     }
-
-    /// `%Ns`: skip white space, then one to N non-space bytes.
-    pub fn word(&mut self, max: usize) -> Option<&'a str> {
-        let b = self.rest().as_bytes();
-        let mut i = 0;
-        while i < b.len() && is_c_space(b[i]) {
-            i += 1;
-        }
-        self.pos += i;
-        let r = self.rest();
-        let b = r.as_bytes();
-        let mut n = 0;
-        while n < b.len() && n < max && !is_c_space(b[n]) {
-            n += 1;
-        }
-        while n > 0 && !r.is_char_boundary(n) {
-            n -= 1;
-        }
-        if n == 0 {
-            return None;
-        }
-        self.pos += n;
-        Some(&r[..n])
-    }
 }
 
 /// One sscanf directive.
@@ -304,8 +280,6 @@ pub enum Fmt {
     Lit(&'static str),
     /// `%d` / `%lld`
     Int,
-    /// `%Ns`
-    Word(usize),
 }
 
 /// One successful conversion.
@@ -349,10 +323,6 @@ pub fn sscanf<'a>(input: &'a str, fmt: &[Fmt]) -> Vec<Conv<'a>> {
             }
             Fmt::Int => match sc.int() {
                 Some(v) => out.push(Conv::I(v)),
-                None => break,
-            },
-            Fmt::Word(max) => match sc.word(max) {
-                Some(s) => out.push(Conv::S(s)),
                 None => break,
             },
         }

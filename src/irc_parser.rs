@@ -3,7 +3,7 @@
 use crate::botflood::{self, Bf};
 use crate::consts::*;
 use crate::cstr::{Tok, eq_ic, irc_eq, now, starts_with_ic, trunc, trunc_string};
-use crate::state::{BotState, ChanReq, ChanStatus, M_I, M_K, OWN_REQ_OP, RosterEntry, S_AUTHED};
+use crate::state::{BotState, ChanReq, ChanStatus, M_I, M_K, RosterEntry, S_AUTHED};
 use crate::{
     auth, bot_comms, chanenf, chanflood, chanlive, channel, commands, crypto, dcc, hub_client,
     irc_client, ircf, logm, pool,
@@ -68,7 +68,6 @@ fn handle_mode_change(state: &mut BotState, channel: &str, modes: &str, args: &s
                         c.op_request_pending = false;
                         c.op_request_retry_count = 0;
                         logm!(state, L_INFO, "[INFO] I am now OP in {}\n", channel);
-                        hub_client::grant_held_ops(state, ci);
                     } else {
                         // Deopped: re-read the channel before choosing a
                         // helper (the roster was not refreshed while we
@@ -247,6 +246,14 @@ pub fn handle_line(state: &mut BotState, line: &str) {
         "303" => {
             if let Some((_, rest)) = params.split_once(' ') {
                 pool::netproof_ison(state, rest);
+            }
+        }
+        // RPL_WHOISUSER "<me> <nick> <user> <host> * :real" -- a link proof's
+        "311" => {
+            let mut t = Tok::new(params);
+            t.next(" ");
+            if let (Some(n), Some(u), Some(h)) = (t.next(" "), t.next(" "), t.next(" ")) {
+                pool::netproof_whois_user(state, n, u, h);
             }
         }
         // RPL_WHOISSERVER "<me> <nick> <server> :info" -- a link proof answer
@@ -626,7 +633,6 @@ fn on_who_reply(state: &mut BotState, params: &str) {
             "[INFO] I am now OP in {} (seen in WHO)\n",
             name
         );
-        hub_client::grant_held_ops(state, ci);
     }
 }
 
@@ -747,10 +753,9 @@ fn on_end_of_who(state: &mut BotState, params: &str) {
     state.chans[ci].op_request_pending = true;
 
     if now - state.last_op_request_sent >= OP_REQUEST_MIN_INTERVAL {
-        // A 2.5.4 hub: the election picks a bot that can (linked, opped,
-        // +bitch) and answers ok / none / denied (channel::own_*).  An older
-        // hub: the named-helper request, with the same wait for a result.
-        let mut sent_via_hub = channel::own_op_request(state, ci);
+        // The hub's election picks a bot that can (linked, opped, +bitch) and
+        // answers ok / none / denied (channel::own_*).
+        let sent_via_hub = channel::own_op_request(state, ci);
         if sent_via_hub {
             logm!(
                 state,
@@ -760,52 +765,10 @@ fn on_end_of_who(state: &mut BotState, params: &str) {
                 helpers.len(),
                 state.chans[ci].op_request_retry_count + 1
             );
-        } else {
-            logm!(
-                state,
-                L_DEBUG,
-                "[OP-REQ] Looking up UUID for helper: nick={} hostmask={}\n",
-                chosen.nick,
-                chosen.hostmask
-            );
-            // The trusted entry that matched this helper (auth: an exact mask
-            // before a wildcard) names the bot to ask.
-            let uuid = auth::trusted_bot_by_host(state, &chosen.hostmask)
-                .map(|i| state.trusted_bots[i].uuid.clone())
-                .filter(|u| !u.is_empty() && hub_client::bot_on_hub(state, u));
-            if let Some(uuid) = uuid {
-                logm!(state, L_DEBUG, "[OP-REQ] Found UUID, trying hub request\n");
-                sent_via_hub = hub_client::request_op(state, &uuid, &name);
-                logm!(
-                    state,
-                    L_DEBUG,
-                    "[OP-REQ] hub_client_request_op returned: {}\n",
-                    sent_via_hub as i32
-                );
-                if sent_via_hub {
-                    logm!(
-                        state,
-                        L_INFO,
-                        "[OP-REQ] Need ops in {}: asked {} through the hub (attempt {})\n",
-                        name,
-                        chosen.nick,
-                        state.chans[ci].op_request_retry_count + 1
-                    );
-                }
-                if sent_via_hub && let Some(c) = state.chans.get_mut(ci) {
-                    c.own_rid[OWN_REQ_OP].clear(); // an older hub: no answer comes
-                    c.own_sent[OWN_REQ_OP] = now;
-                }
-            }
         }
         if !sent_via_hub {
-            logm!(
-                state,
-                L_DEBUG,
-                "[OP-REQ] Hub unavailable, no UUID match or helper on no hub; falling back to PRIVMSG\n"
-            );
             let why = if state.hub_authenticated {
-                "helper on no hub"
+                "hub request not sent"
             } else {
                 "no hub"
             };

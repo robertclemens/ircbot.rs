@@ -203,7 +203,8 @@ fn bots_tree_row(
     } else if r.name.is_empty() {
         "(unnamed)".to_string()
     } else {
-        r.name.clone()
+        // a bot's nick travels escaped (plan H3)
+        crate::field_codec::unescape(&r.name).into_owned()
     };
     // A hub that sends the node's start time leaves the uptime to us (a
     // clock skew past it is "-", not a negative).  An older hub stamped the
@@ -2245,16 +2246,12 @@ fn cmd_chnick(state: &mut BotState, nick: &str, a: Args<'_>) {
         return;
     };
     if !is_valid_bot_nick(new) {
-        if new.contains('|') {
-            say(state, nick, "Error: New nick cannot contain '|'.");
-        } else {
-            ircf!(
-                state,
-                "PRIVMSG {} :Error: New nick too long (max {} chars).\r\n",
-                nick,
-                MAX_NICK - 1
-            );
-        }
+        ircf!(
+            state,
+            "PRIVMSG {} :Error: New nick too long (max {} chars).\r\n",
+            nick,
+            MAX_NICK - 1
+        );
         return;
     }
     // Names are unique across bots, admins and opers.
@@ -3335,9 +3332,9 @@ fn cmd_bots(state: &mut BotState, nick: &str, a: Args<'_>) {
                 "{}{} ({})",
                 if offline.is_empty() { "" } else { ", " },
                 if r.name.is_empty() {
-                    "(unnamed)"
+                    std::borrow::Cow::Borrowed("(unnamed)")
                 } else {
-                    r.name.as_str()
+                    crate::field_codec::unescape(&r.name) // escaped on the wire (plan H3)
                 },
                 ts
             );
@@ -3546,6 +3543,7 @@ fn cmd_add_hub(state: &mut BotState, nick: &str, a: Args<'_>) {
         addr: trunc_string(addr, 256),
         ed_pub,
         ed_pub_set: true,
+        pub64: <[u8; HUB_KEY_RAW_LEN]>::try_from(&dec[..]).ok(),
     });
     // The first hub: hub-managed from now on, so the dial list is the pool
     // (none yet: it stays on its current server, plan D13).
@@ -3590,7 +3588,11 @@ fn cmd_del_hub(state: &mut BotState, nick: &str, a: Args<'_>) {
         );
         hub_client::disconnect(state);
     }
-    state.hubs.remove(i);
+    let mut gone = state.hubs.remove(i);
+    zeroize::Zeroize::zeroize(&mut gone.ed_pub);
+    if let Some(p) = gone.pub64.as_mut() {
+        zeroize::Zeroize::zeroize(p);
+    }
     // The last hub gone: the bot is standalone and keeps the servers it knew
     // -- the usable pool becomes its s| list (plan §5.1, Q4).
     if state.hubs.is_empty() {

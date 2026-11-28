@@ -25,6 +25,7 @@ mod crypto;
 mod cstr;
 mod dcc;
 mod elf_needs;
+mod field_codec;
 mod glob_overlap;
 mod hub_client;
 mod irc_client;
@@ -351,13 +352,11 @@ fn run_config_wizard() -> io::Result<()> {
                 state.current_nick = state.target_nick.clone();
                 break;
             }
-            if state.target_nick.contains('|') {
-                cli::err("a nick cannot hold '|' (it delimits the records)");
-            } else if !is_valid_bot_nick(&state.target_nick) {
+            if !is_valid_bot_nick(&state.target_nick) {
                 cli::err(&format!("a nick is 1-{} characters", MAX_NICK - 1));
             } else {
                 cli::err(
-                    "not an IRC nick: start with a letter or one of []\\`_^{}, then letters, digits, those or '-'",
+                    "not an IRC nick: start with a letter or one of []\\`_^{}|, then letters, digits, those or '-'",
                 );
             }
         }
@@ -425,7 +424,7 @@ fn run_config_wizard() -> io::Result<()> {
                 if state.hubs.iter().any(|h| h.addr == addr) {
                     cli::err(&format!("{addr} is already in the list: skipped"));
                 } else {
-                    let (ed_pub, typed) = loop {
+                    let (ed_pub, pub64, typed) = loop {
                         let k = cli::ask("public key", 256);
                         let k = k.trim_end_matches([' ', '\r', '\n', '\t']).to_string();
                         match crypto::b64_decode(&k) {
@@ -433,7 +432,8 @@ fn run_config_wizard() -> io::Result<()> {
                                 // The Ed25519 half is what the handshake verifies.
                                 let mut p = [0u8; 32];
                                 p.copy_from_slice(&d[..32]);
-                                break (p, k);
+                                let full = <[u8; HUB_KEY_RAW_LEN]>::try_from(&d[..]).ok();
+                                break (p, full, k);
                             }
                             _ => cli::err(
                                 "expected the hub's 88-char public key (./irchub -id or hub show)",
@@ -444,6 +444,7 @@ fn run_config_wizard() -> io::Result<()> {
                         addr: addr.clone(),
                         ed_pub,
                         ed_pub_set: true,
+                        pub64,
                     });
                     hub_keys.push(Zeroizing::new(typed));
                     cli::ok(&format!("hub {}: {addr}", state.hubs.len()));

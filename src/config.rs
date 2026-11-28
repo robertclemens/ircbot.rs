@@ -18,7 +18,7 @@ use crate::secret::Locked;
 use crate::state::{
     BotState, ChanStatus, HubEntry, MaskRecord, TrustedBot, UserLine, UserRecord, lww_accepts,
 };
-use crate::{access, chancfg, channel, hub_client, logm};
+use crate::{access, chancfg, channel, field_codec, hub_client, logm};
 
 /// A key-shaped field: Some(b64) only if it is exactly a valid key.
 fn field_pubkey(f: &str) -> Option<String> {
@@ -82,7 +82,7 @@ pub fn parse_bot_line(data: &str) -> Option<TrustedBot> {
         return None;
     }
     let mut out = TrustedBot {
-        mask: f[0].to_string(),
+        mask: field_codec::unescape(f[0]).into_owned(),
         ..TrustedBot::default()
     };
     if f[1].len() >= UUID_BUF {
@@ -106,7 +106,13 @@ pub fn format_bot_line(tb: &TrustedBot) -> String {
     } else {
         String::new()
     };
-    format!("b|{}|{}|{}|{}\n", tb.mask, tb.uuid, pb, tb.ts)
+    format!(
+        "b|{}|{}|{}|{}\n",
+        field_codec::escape(&tb.mask),
+        tb.uuid,
+        pb,
+        tb.ts
+    )
 }
 
 /// "m|uuid|mask|add/del|last_used|ts\n".
@@ -114,7 +120,7 @@ pub fn format_mask_line(m: &MaskRecord) -> String {
     format!(
         "m|{}|{}|{}|{}|{}\n",
         m.uuid,
-        m.mask,
+        field_codec::escape(&m.mask),
         if m.is_active { "add" } else { "del" },
         m.last_used,
         m.timestamp
@@ -337,7 +343,10 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
         let typ = line.as_bytes()[0];
         let data = &line[2..];
         match typ {
-            b'n' => state.target_nick = trunc_string(data, MAX_NICK),
+            b'n' => {
+                // decoded before it is cut to MAX_NICK (plan H3)
+                state.target_nick = trunc_string(&field_codec::unescape(data), MAX_NICK);
+            }
             // Server (bot-specific): the local list (pool::servers_rebuild
             // dials it)
             b's' => {
@@ -359,7 +368,8 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
             // P|1: local s| already offered to the pool
             b'P' => state.pool_migrated = data == "1",
             b'c' => {
-                if let Some((chan, key, op, ts)) = parse_cfg_chan(data) {
+                if let Some((mut chan, key, op, ts)) = parse_cfg_chan(data) {
+                    field_codec::unescape_inplace(&mut chan);
                     // Channel names match regardless of ASCII case (D39): a
                     // file that holds both "#Chan" and "#chan" merges into
                     // one entry, the newest stamp winning (the first
@@ -585,7 +595,7 @@ fn load_mask_line(state: &mut BotState, data: &str) {
     }
     state.mask_records.push(MaskRecord {
         uuid: f[0].to_string(),
-        mask: f[1].to_string(),
+        mask: field_codec::unescape(f[1]).into_owned(),
         is_active: f[2] == "add",
         last_used: atoll(f[3]),
         timestamp: atoll(f[4]),
@@ -607,6 +617,7 @@ fn load_hub_line(state: &mut BotState, data: &str) {
                 Some(dec) if dec.len() == 32 || dec.len() == HUB_KEY_RAW_LEN => {
                     he.ed_pub.copy_from_slice(&dec[..32]);
                     he.ed_pub_set = true;
+                    he.pub64 = <[u8; HUB_KEY_RAW_LEN]>::try_from(&dec[..]).ok();
                 }
                 _ => logm!(
                     state,
@@ -627,7 +638,7 @@ fn load_hub_line(state: &mut BotState, data: &str) {
 fn serialize(state: &BotState) -> Option<Zeroizing<String>> {
     let mut out = Zeroizing::new(String::with_capacity(4096));
     let mut push = |s: &str| out.push_str(s);
-    push(&format!("n|{}\n", state.target_nick));
+    push(&format!("n|{}\n", field_codec::escape(&state.target_nick)));
     for s in &state.local_servers {
         push(&format!("s|{s}\n"));
     }
@@ -643,7 +654,7 @@ fn serialize(state: &BotState) -> Option<Zeroizing<String>> {
         }
         push(&format!(
             "c|{}|{}|{}|{}\n",
-            c.name,
+            field_codec::escape(&c.name),
             c.ckey,
             if c.is_managed { "add" } else { "del" },
             c.timestamp
@@ -697,10 +708,15 @@ fn serialize(state: &BotState) -> Option<Zeroizing<String>> {
     if !state.vhost.is_empty() {
         push(&format!("v|{}\n", state.vhost));
     }
-    // Per-hub pins.
+    // Per-hub pins: the 88-char public key when the bot was given it, else the
+    // 44-char Ed25519 half (a line saved that way stays so until re-added).
     for h in &state.hubs {
         if h.ed_pub_set {
-            push(&format!("h|{}|{}\n", h.addr, crypto::b64_encode(&h.ed_pub)));
+            let key = match &h.pub64 {
+                Some(p) => crypto::b64_encode(p),
+                None => crypto::b64_encode(&h.ed_pub),
+            };
+            push(&format!("h|{}|{}\n", h.addr, key));
         } else {
             push(&format!("h|{}\n", h.addr));
         }
