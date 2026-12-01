@@ -1702,7 +1702,26 @@ fn cmd_jump(state: &mut BotState, nick: &str, a: Args<'_>) {
         })
     };
     let Some(idx) = target else {
-        if !state.hubs.is_empty() && crate::pool_rec::hostport_parse(arg1).is_some() {
+        let jparsed = if state.hubs.is_empty() {
+            None
+        } else {
+            crate::pool_rec::hostport_parse(arg1)
+        };
+        if let Some((jh, jp)) = &jparsed
+            && crate::pool::entry_outside_order(state, jh, *jp)
+        {
+            // a pool server the hubs' order leaves out: maxperhost, or the
+            // order naming it is not here yet
+            ircf!(
+                state,
+                "PRIVMSG {} :Error: {} is not in my server order (maxperhost for this host, \
+                 or a new server: try again in a few seconds).\r\n",
+                nick,
+                arg1
+            );
+            return;
+        }
+        if jparsed.is_some() {
             // Hub-managed: an operator override to a host outside the pool,
             // dialed once and not added to it (plan §5.6).
             state.jump_once = trunc_string(arg1, crate::pool_rec::POOL_HOST_MAX + 8);

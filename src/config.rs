@@ -491,6 +491,18 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
                     chancfg::apply_d_line(state, data);
                 }
             }
+            // W|<hex>|<P|S>|<ts>: the network id (2.5.5)
+            b'W' => {
+                let f: Vec<&str> = data.splitn(3, '|').collect();
+                if f.len() == 3 && crate::state::netid_valid(f[0]) && (f[1] == "P" || f[1] == "S") {
+                    let (ts, used) = crate::cstr::strtoll(f[2]);
+                    if used > 0 {
+                        state.net_id = f[0].to_string();
+                        state.net_sealed = f[1] == "S";
+                        state.net_id_ts = ts.max(0);
+                    }
+                }
+            }
             b'O' => {
                 if let Some((flags, ts)) = parse_opt_line(data) {
                     state.opt_flags = flags;
@@ -607,6 +619,14 @@ fn load_mask_line(state: &mut BotState, data: &str) {
 /// (32 raw bytes) or 88-char (combined key; first 32 bytes).
 fn load_hub_line(state: &mut BotState, data: &str) {
     if state.hubs.len() >= MAX_HUBS {
+        let addr = data.split('|').next().unwrap_or("");
+        logm!(
+            state,
+            L_INFO,
+            "[CFG] Hub line '{}' dropped: at most {} hubs; remove one (-hub) to use it\n",
+            addr,
+            MAX_HUBS
+        );
         return;
     }
     let mut he = HubEntry::default();
@@ -736,6 +756,14 @@ fn serialize(state: &BotState) -> Option<Zeroizing<String>> {
     }
     if state.admin_delta_pending {
         push("D|1\n");
+    }
+    if !state.net_id.is_empty() {
+        push(&format!(
+            "W|{}|{}|{}\n",
+            state.net_id,
+            if state.net_sealed { 'S' } else { 'P' },
+            state.net_id_ts
+        ));
     }
     (out.len() < MAX_CONFIG_SIZE).then_some(out)
 }

@@ -148,15 +148,18 @@ fn hrw(bot_uuid: &str, entry_uuid: &str) -> u64 {
     u64::from_be_bytes(b)
 }
 
-/// Eligible entries (pool indexes) in this bot's dial order: the hubs' R|
-/// order first (a higher score for an earlier place), then any entry the
-/// order does not name yet (a server added since) in HRW order behind it.
+/// Eligible entries (pool indexes) in this bot's dial order: with an R|
+/// order from the hubs, the entries it names in its order and no others
+/// (2.5.5: the order keeps the host under maxperhost; a server added since
+/// waits for the next order, and an empty order leaves the bot off IRC);
+/// without one, every entry in HRW order.
 fn ranked(state: &BotState) -> Vec<usize> {
     let mut r: Vec<(usize, u64)> = state
         .pool
         .iter()
         .enumerate()
         .filter(|(_, e)| entry_eligible(e))
+        .filter(|(_, e)| !state.pool_order_known || state.pool_order.ids.contains(&e.s.uuid))
         .map(|(i, e)| {
             let at = if state.pool_order_known {
                 state.pool_order.ids.iter().position(|id| *id == e.s.uuid)
@@ -204,6 +207,18 @@ fn slot_same(
         return true;
     }
     dial_count(list_a, dial_a) == 1 && dial_count(list_b, dial_b) == 1
+}
+
+/// The rebuild's idle line: unplaced (2.5.5, an empty order) or idle_text.
+fn rebuild_idle_text(state: &BotState) -> String {
+    if state.pool_known && state.pool_order_known && state.pool_order.ids.is_empty() {
+        format!(
+            "[POOL] Network {POOL_DEFAULT_NET}: unplaced -- every server has maxperhost bots \
+             from this host; off IRC until the hubs give an order\n"
+        )
+    } else {
+        idle_text(state)
+    }
 }
 
 fn idle_text(state: &BotState) -> String {
@@ -342,7 +357,7 @@ pub fn servers_rebuild(state: &mut BotState) {
     if idle && !state.pool_idle {
         state.pool_idle_warned = 0;
         if !connected {
-            let t = idle_text(state);
+            let t = rebuild_idle_text(state);
             logm!(state, L_INFO, "{}", t);
             state.pool_idle_warned = now();
         }
@@ -359,6 +374,23 @@ pub fn servers_rebuild(state: &mut BotState) {
     state.pool_idle = idle;
     if idle && !connected {
         link_note(state, "idle", Some(""));
+    }
+}
+
+/// pool_entry_outside_order(): a pool entry at host:port that this bot's R|
+/// order leaves out (2.5.5: the hubs keep the host under maxperhost there,
+/// or the order is not out yet): `jump` refuses it.
+pub fn entry_outside_order(state: &BotState, host: &str, port: i32) -> bool {
+    if !state.pool_order_known {
+        return false;
+    }
+    match state
+        .pool
+        .iter()
+        .find(|e| !e.s.deleted && e.s.port == port && eq_ic(&e.s.host, host))
+    {
+        Some(e) => !state.pool_order.ids.contains(&e.s.uuid),
+        None => false,
     }
 }
 
@@ -1155,6 +1187,17 @@ pub fn pick_slot(state: &BotState, now: i64) -> (Option<usize>, i64) {
 /// The hub's new R| order, logged (hub_client.c's 'R' line).
 pub fn log_order(state: &mut BotState) {
     let o = &state.pool_order;
+    if o.ids.is_empty() {
+        let generation = o.generation;
+        logm!(
+            state,
+            L_INFO,
+            "[POOL] Server order from the hub: unplaced, no server has room under maxperhost \
+             (gen {:08x})\n",
+            generation
+        );
+        return;
+    }
     let (n, first, slot, slots, generation) = (
         o.ids.len(),
         o.ids[0].clone(),
@@ -1217,6 +1260,19 @@ pub fn move_to_entry(state: &mut BotState, entry: &str) -> bool {
 pub fn move_to_first(state: &mut BotState) -> bool {
     if state.hubs.is_empty() || !state.pool_order_known || (state.status & S_CONNECTED) == 0 {
         return false;
+    }
+    // unplaced (2.5.5, an empty order): no server has room for this host
+    // under maxperhost; a forced rebalance takes the bot off IRC until a new
+    // order
+    if state.pool_order.ids.is_empty() {
+        logm!(
+            state,
+            L_INFO,
+            "[POOL] Rebalance: unplaced under maxperhost, leaving IRC until a server has room\n"
+        );
+        ircf!(state, "QUIT :Leaving: server cap for this host\r\n");
+        irc_client::disconnect(state);
+        return true;
     }
     let on = state
         .irc_server_idx
@@ -1293,12 +1349,29 @@ mod tests {
         assert!(!ingest_line(&mut s, b'R', "00000000|0|1|15|x|0"));
         assert!(ingest_line(&mut s, b'R', &format!("{v}|0")));
         assert!(s.pool_order_known);
-        // the order first, then what it does not name
+        // only what the order names, in its order (2.5.5: b.x.net is left
+        // out, as the hubs' maxperhost would leave it)
         let r: Vec<String> = ranked(&s)
             .iter()
             .map(|&i| s.pool[i].s.host.clone())
             .collect();
-        assert_eq!(r, ["c.x.net", "a.x.net", "b.x.net"]);
+        assert_eq!(r, ["c.x.net", "a.x.net"]);
+        assert!(entry_outside_order(&s, "b.x.net", 6667));
+        assert!(!entry_outside_order(&s, "a.x.net", 6667));
+        // an empty order (unplaced): nothing to dial
+        let mut e = pool_rec::PoolOrder {
+            slot: 0,
+            slots: 1,
+            gap: 15,
+            ..Default::default()
+        };
+        let ev = pool_rec::order_format(&mut e).unwrap();
+        let mut u = BotState::for_test();
+        for h in ["a.x.net", "b.x.net"] {
+            assert!(ingest_line(&mut u, b'S', &format!("{}|100", srv(h))));
+        }
+        assert!(ingest_line(&mut u, b'R', &format!("{ev}|0")));
+        assert!(ranked(&u).is_empty());
         // cached in the .cnf lines, and read back
         let lines = format_lines(&s).unwrap();
         assert!(lines.contains(&format!("R|{v}|0\n")));

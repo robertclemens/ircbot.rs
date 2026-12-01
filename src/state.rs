@@ -1003,6 +1003,19 @@ pub struct BotState {
 
     pub opt_flags: String,
     pub opt_flags_ts: i64,
+    /// 2.5.5 network id (W| in the config): provisional ids follow the hub,
+    /// a sealed one never changes.  `hub_net_refused[i]`: hubs[i] is in
+    /// another network, not dialed before then (volatile).
+    pub net_id: String,
+    pub net_sealed: bool,
+    pub net_id_ts: i64,
+    pub hub_net_refused: [i64; MAX_HUBS],
+    /// the id the last refusing hub named, and when "every hub refuses" was
+    /// last logged (hourly, volatile)
+    pub net_refused_id: String,
+    pub net_refused_logged: i64,
+    /// CMD_NET_HELD: this link's hub holds our config (volatile)
+    pub net_held: bool,
 
     pub bot_uuid: String,
     /// Base64 of the identity private key: config serialization only.
@@ -1249,6 +1262,13 @@ impl BotState {
             last_config_write: 0,
             opt_flags: String::new(),
             opt_flags_ts: 0,
+            net_id: String::new(),
+            net_sealed: false,
+            net_id_ts: 0,
+            hub_net_refused: [0; MAX_HUBS],
+            net_refused_id: String::new(),
+            net_refused_logged: 0,
+            net_held: false,
             bot_uuid: String::new(),
             hub_key: Zeroizing::new(String::new()),
             hub_key_raw: Locked::new(),
@@ -1377,6 +1397,14 @@ pub fn lww_accepts(in_ts: i64, in_active: bool, cur_ts: i64, cur_active: bool) -
 
 /// LWW acceptance for the hub-pushed opt flags: newer wins; on a tie the
 /// byte-wise greater flag string wins.  Mirrors irchub hub_opt_accepts.
+/// 32 lower-case hex: a network id (2.5.5).
+pub fn netid_valid(hex: &str) -> bool {
+    hex.len() == NETID_HEX_LEN
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn opt_accepts(in_ts: i64, in_flags: &str, cur_ts: i64, cur_flags: &str) -> bool {
     in_ts > cur_ts || (in_ts == cur_ts && in_flags.as_bytes() > cur_flags.as_bytes())
 }

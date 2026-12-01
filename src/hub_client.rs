@@ -277,6 +277,7 @@ pub fn disconnect(state: &mut BotState) {
     state.hub_connected = false;
     state.hub_authenticated = false;
     state.hub_connecting = false;
+    state.net_held = false; // CMD_NET_HELD is this link's word only
     state.pool_hub_seen = false; // the next hub proves it keeps a pool afresh
     channel::join_gate_hub_down(state); // hm| is this link's word only
     channel::chan_state_hub_down(state); // the next hub link gets the list afresh
@@ -1278,6 +1279,17 @@ pub fn generate_config_payload(state: &BotState) -> String {
     let max = MAX_BUFFER - 64;
     let mut out = String::new();
     let hub_only = state.is_opt_set(OPT_HUB_ONLY_MUTATIONS);
+    // 2.5.5: the network id this bot holds and the hubs it dials lead the
+    // push, so a push the hub splits carries them in its first frame (the
+    // hub checks both before it takes anything in).
+    if !state.net_id.is_empty() {
+        out.push_str(&format!(
+            "ni|{}|{}\n",
+            state.net_id,
+            if state.net_sealed { 'S' } else { 'P' }
+        ));
+    }
+    out.push_str(&hublist_line(state));
     for c in state.chans.iter().filter(|_| !hub_only) {
         if c.timestamp == 0 && !c.is_managed {
             continue; // known only from its C| line: no c| of its own yet
@@ -1345,7 +1357,6 @@ pub fn generate_config_payload(state: &BotState) -> String {
             state.current_nick_ts
         ));
     }
-    add(hublist_line(state));
     out
 }
 
@@ -1581,6 +1592,25 @@ pub fn push_channel(state: &mut BotState, ci: usize) {
 }
 
 /// One CMD_BOT_IRC_LINK, if this hub link takes them (it sent an N|).
+/// CMD_BOT_IRC_SRC (2.5.5): the address this bot dials IRC from -- its vhost
+/// when it is a literal irc_connect binds (an invalid one is ignored there),
+/// else "-": the hub groups bots by it for maxperhost.  Only to a hub that
+/// sent CMD_NET_ID (2.5.5+).
+fn send_irc_src(state: &mut BotState) {
+    let v = state.vhost.as_str();
+    let src = if !v.is_empty()
+        && !v.eq_ignore_ascii_case("NULL")
+        && v.parse::<std::net::IpAddr>().is_ok()
+    {
+        v.to_string()
+    } else {
+        "-".to_string()
+    };
+    if state.hub_authenticated {
+        send_frame(state, CMD_BOT_IRC_SRC, src.as_bytes());
+    }
+}
+
 pub fn send_irc_link(state: &mut BotState, payload: &str) -> bool {
     if !state.hub_authenticated || !state.pool_hub_seen {
         return false;
@@ -3002,6 +3032,104 @@ pub fn user_chan_tick(state: &mut BotState) {
     }
 }
 
+/// CMD_NET_ID "<hex>|<P|S>" from the hub just authenticated (2.5.5).  A
+/// provisional id follows the hub; a sealed one never changes, and a hub
+/// naming another id is dropped and skipped for NETID_BOT_RETRY s.  It is the
+/// hub's first frame, so nothing of its config has been taken yet.
+fn net_id(state: &mut BotState, payload: &str) {
+    let b = payload.as_bytes();
+    if b.len() != NETID_HEX_LEN + 2
+        || b[NETID_HEX_LEN] != b'|'
+        || (b[NETID_HEX_LEN + 1] != b'P' && b[NETID_HEX_LEN + 1] != b'S')
+    {
+        return;
+    }
+    let hex = &payload[..NETID_HEX_LEN];
+    if !crate::state::netid_valid(hex) {
+        return;
+    }
+    let sealed = b[NETID_HEX_LEN + 1] == b'S';
+    if state.net_sealed && hex != state.net_id {
+        let hub = if state.current_hub.is_empty() {
+            "?".to_string()
+        } else {
+            state.current_hub.clone()
+        };
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Hub {} is in network {}, this bot in {}: link dropped, trying my other hubs\n",
+            hub,
+            &hex[..8],
+            &state.net_id[..8]
+        );
+        if let Some(i) = state.hub_dial_idx.filter(|&i| i < MAX_HUBS) {
+            state.hub_net_refused[i] = now() + NETID_BOT_RETRY;
+        }
+        state.net_refused_id = hex.to_string();
+        disconnect(state);
+        return;
+    }
+    state.net_refused_logged = 0; // a hub took us: the next all-refused round logs
+    send_irc_src(state);
+    if hex == state.net_id && state.net_sealed == sealed {
+        return;
+    }
+    if hex != state.net_id || sealed {
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Network id {} ({})\n",
+            &hex[..8],
+            if sealed { "sealed" } else { "provisional" }
+        );
+    }
+    state.net_id = hex.to_string();
+    state.net_sealed = sealed;
+    state.net_id_ts = now();
+    crate::config::write_local_with_state_pass(state);
+}
+
+/// CMD_NET_HELD from the linked hub (2.5.5): "<addr>/<fp>,..." = the hubs in
+/// our list the network does not know, so it holds our config; "" = lifted.
+/// Logged once per change.  C `hub_client_net_held`.
+fn net_held(state: &mut BotState, payload: &str) {
+    if payload.len() > MAX_HUBS * (HL_ADDR_MAX + 1 + HL_FP_LEN + 1)
+        || payload.bytes().any(|c| !(0x20..=0x7e).contains(&c))
+    {
+        return;
+    }
+    let hub = if state.current_hub.is_empty() {
+        "?".to_string()
+    } else {
+        state.current_hub.clone()
+    };
+    if payload.is_empty() {
+        if state.net_held {
+            logm!(
+                state,
+                L_INFO,
+                "[HUB] Hub {} lifted its hold on this bot's config\n",
+                hub
+            );
+        }
+        state.net_held = false;
+        return;
+    }
+    if state.net_held {
+        return;
+    }
+    state.net_held = true;
+    logm!(
+        state,
+        L_INFO,
+        "[HUB] Hub {} holds this bot's config: its hub list names {}, which that network \
+         does not know -- remove it (-hub) or have an admin hub add it\n",
+        hub,
+        payload
+    );
+}
+
 fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
     match cmd {
         CMD_PING => {
@@ -3038,6 +3166,8 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
             }
         }
         // payload: the target hub's Ed25519 key, base64
+        CMD_NET_ID => net_id(state, payload),
+        CMD_NET_HELD => net_held(state, payload),
         CMD_BOT_HUB_MOVE => {
             let raw = (payload.len() < 64)
                 .then(|| crypto::b64_decode(payload))
@@ -3228,7 +3358,45 @@ pub fn connect(state: &mut BotState) {
     state.last_hub_connect_attempt = now;
     state.hub_connecting = true;
     // none keyed: says so below
-    let idx = pick(state).unwrap_or_else(|| crypto::random_index(state.hubs.len()));
+    let idx = match pick(state) {
+        Some(i) => i,
+        None => {
+            // 2.5.5: every keyed hub is in another network -- wait for the
+            // first skip to end instead of dialing one that refused us
+            let soonest = (0..state.hubs.len().min(MAX_HUBS))
+                .filter(|&i| state.hubs[i].ed_pub_set && state.hub_net_refused[i] > now)
+                .map(|i| state.hub_net_refused[i])
+                .min();
+            match soonest {
+                // none keyed: says so below
+                None => crypto::random_index(state.hubs.len()),
+                Some(soonest) => {
+                    if state.net_refused_logged == 0
+                        || now - state.net_refused_logged >= NETID_REFUSED_LOG
+                    {
+                        state.net_refused_logged = now;
+                        let theirs = if state.net_refused_id.len() >= 8 {
+                            state.net_refused_id[..8].to_string()
+                        } else {
+                            "?".to_string()
+                        };
+                        let ours = state.net_id[..state.net_id.len().min(8)].to_string();
+                        logm!(
+                            state,
+                            L_INFO,
+                            "[HUB] Every hub refuses this bot: they are in network {}, this bot in {}; \
+                     fix its hub list (-hub) or re-create the bot on the right network\n",
+                            theirs,
+                            ours
+                        );
+                    }
+                    state.hub_connecting = false;
+                    state.hub_retry_delay = soonest - now;
+                    return;
+                }
+            }
+        }
+    };
     if idx < 32 {
         state.hub_tried |= 1 << idx;
     }
@@ -3316,8 +3484,10 @@ pub struct HubDial {
 /// Hubs that can be dialed (a pinned key): bit i = hubs[i].
 fn dialable(state: &BotState) -> u32 {
     let mut m = 0u32;
+    let t = now();
     for (i, h) in state.hubs.iter().enumerate().take(MAX_HUBS) {
-        if !h.addr.is_empty() && h.ed_pub_set {
+        // 2.5.5: not one in another network
+        if !h.addr.is_empty() && h.ed_pub_set && state.hub_net_refused[i] <= t {
             m |= 1 << i;
         }
     }

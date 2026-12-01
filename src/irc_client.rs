@@ -903,9 +903,12 @@ pub fn connect(state: &mut BotState) {
     // pool and its R| server order, all current before the first JOIN) --
     // only while a hub link is coming up or up, or the round's next hub is
     // about to be dialed: a bot whose hubs all fail must not stay off IRC
-    // (test_80 restart storm).
+    // (test_80 restart storm).  2.5.5: the hub's pool with no R| yet waits
+    // too -- a bot added a moment ago gets its first config before the hubs
+    // computed its order (2 s debounce), and dialing by HRW then could put a
+    // host over maxperhost before the order says so.
     if managed
-        && !state.hub_cfg_synced
+        && (!state.hub_cfg_synced || (!state.pool.is_empty() && !state.pool_order_known))
         && attempt_now - state.bot_start_time < HUB_SYNC_WAIT
         && (state.hub_connecting || state.hub_connected || state.hub_retry_delay == 0)
     {

@@ -376,6 +376,26 @@ pub const CMD_BOT_MOVE: u8 = 0x98;
 pub const CMD_BOT_CHAN_STATE: u8 = 0x9A;
 /// Hub -> Bot: dial this pinned hub next (bot move).
 pub const CMD_BOT_HUB_MOVE: u8 = 0x9B;
+/// 2.5.5 network id (irchub docs/plans/2026-11-28_network_id_plan.md).
+/// CMD_NET_ID "<hex>|<P|S>": the hub's network id, the first frame after the
+/// auth ACK.  The bot keeps it in W|<hex>|<P|S>|<ts> and names it in every
+/// full push as ni|<hex>|<P|S>.  Sealed and different: the link is dropped
+/// and that hub skipped for NETID_BOT_RETRY s.  CMD_PEER_NETID (0xA0) is
+/// hub-only.
+pub const CMD_NET_ID: u8 = 0xA1;
+/// CMD_NET_HELD "<addr>/<fp>,...": the hub holds this bot's config because
+/// its hub list names hubs the network does not know; "" = hold lifted.
+pub const CMD_NET_HELD: u8 = 0xA2;
+/// CMD_BOT_IRC_SRC "<ip>|-": the address this bot dials IRC from, its vhost
+/// (an IPv4/IPv6 literal) or "-" for none (the hub then takes the address
+/// the link comes from).  Bot -> 2.5.5 hub only: sent when CMD_NET_ID
+/// arrives, which a 2.5.4 hub never sends.  Volatile on the hub: maxperhost
+/// counts bots by it (irchub server order plan §12).
+pub const CMD_BOT_IRC_SRC: u8 = 0xA4;
+/// s: "every hub refuses" warning interval
+pub const NETID_REFUSED_LOG: i64 = 3600;
+pub const NETID_HEX_LEN: usize = 32;
+pub const NETID_BOT_RETRY: i64 = 600;
 /// no R| under an older hub: 0..5 s
 pub const POOL_DIAL_JITTER: i64 = 6;
 /// s: a hub-managed bot with no R| order yet waits 0..29 s before a dial, so
