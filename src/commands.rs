@@ -1674,6 +1674,21 @@ In-place 'update' is only available on standalone (hub-less) bots.",
     }
 }
 
+/// jump_host_split(): `jump`'s host of "host[:port]" or "[v6][:port]", and
+/// whether a port follows.  A bracketed host keeps its brackets, as the pool
+/// and the dial list hold it.
+fn jump_host_split(s: &str) -> (&str, bool) {
+    let cut = if s.starts_with('[') {
+        s.find("]:").map(|i| i + 1)
+    } else {
+        s.rfind(':')
+    };
+    match cut {
+        Some(i) => (&s[..i], true),
+        None => (s, false),
+    }
+}
+
 fn cmd_jump(state: &mut BotState, nick: &str, a: Args<'_>) {
     let Some(arg1) = a.a1 else {
         ircf!(state, "QUIT :Jumping servers...\r\n");
@@ -1683,23 +1698,14 @@ fn cmd_jump(state: &mut BotState, nick: &str, a: Args<'_>) {
     // Jump to a named server: host:port as listed when a port is given
     // (servers on one host differ by port), else the first slot of that host
     // whatever its port.
-    let arg_trunc = trunc(arg1, 256);
-    let arg_port = arg_trunc.contains(':') && !arg_trunc.starts_with('[');
-    let arg_host = match arg_trunc.rfind(':') {
-        Some(i) if arg_port => &arg_trunc[..i],
-        _ => arg_trunc,
-    };
+    let (arg_host, arg_port) = jump_host_split(trunc(arg1, 256));
     let target = if arg_port {
         state.server_list.iter().position(|s| eq_ic(arg1, s))
     } else {
-        state.server_list.iter().position(|s| {
-            let s = trunc(s, 256);
-            let h = match s.rfind(':') {
-                Some(i) if !s.starts_with('[') => &s[..i],
-                _ => s,
-            };
-            eq_ic(arg_host, h)
-        })
+        state
+            .server_list
+            .iter()
+            .position(|s| eq_ic(arg_host, jump_host_split(trunc(s, 256)).0))
     };
     let Some(idx) = target else {
         let jparsed = if state.hubs.is_empty() {
@@ -1707,8 +1713,11 @@ fn cmd_jump(state: &mut BotState, nick: &str, a: Args<'_>) {
         } else {
             crate::pool_rec::hostport_parse(arg1)
         };
+        // host only: a pool entry on that host at any port (nightly
+        // 2026-12-01: a new entry not yet in the order was taken for an
+        // outside host and dialed on the default ports)
         if let Some((jh, jp)) = &jparsed
-            && crate::pool::entry_outside_order(state, jh, *jp)
+            && crate::pool::entry_outside_order(state, jh, if arg_port { *jp } else { 0 })
         {
             // a pool server the hubs' order leaves out: maxperhost, or the
             // order naming it is not here yet
@@ -1754,6 +1763,7 @@ fn cmd_jump(state: &mut BotState, nick: &str, a: Args<'_>) {
     state.current_server_index = idx;
     // hub-managed: the load-based pick would ignore the cursor
     state.jump_slot1 = idx + 1;
+    state.jump_why = "jump";
     ircf!(state, "QUIT :Jumping to {}...\r\n", arg1);
     irc_client::disconnect(state);
 }
@@ -3467,6 +3477,18 @@ fn cmd_servers(state: &mut BotState, nick: &str) {
         for i in pool::unlisted(state, MAX_POOL_SERVERS) {
             if shown >= BOT_STATUS_MAX_LINES {
                 break;
+            }
+            if pool::entry_is_eligible(&state.pool[i]) {
+                let s = state.pool[i].s.clone();
+                ircf!(
+                    state,
+                    "PRIVMSG {} :|   {}  port {}  [not in this bot's server order]\r\n",
+                    nick,
+                    pad_right(&s.host, host_w),
+                    pad_right(&s.port.to_string(), 7)
+                );
+                shown += 1;
+                continue;
             }
             let s = state.pool[i].s.clone();
             ircf!(

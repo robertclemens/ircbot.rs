@@ -967,6 +967,7 @@ pub fn connect(state: &mut BotState) {
         }
         return; // everything held; pick_server logged why
     }
+    pool::dial_why(state, pick, once, jumped, attempt_now);
     state.irc_attempt_ok = false; // set again by 001
     if let Some(p) = pick {
         state.current_server_index = p;

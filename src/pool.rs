@@ -335,6 +335,22 @@ pub fn servers_rebuild(state: &mut BotState) {
     state.irc_server_idx = live_new;
     state.current_server_index = live_new.map_or(0, |i| i + 1);
     state.jump_slot1 = jump_new.map_or(0, |i| i + 1); // 0 when its server is gone
+    // 2.5.5: why an up link is off the first server (CMD_BOT_IRC_LINK field
+    // 5).  On it now: nothing.  A new first while up (an order recomputed
+    // under a connected bot, which never moves on its own): "order".
+    if state.irc_link == "up" && state.status & S_CONNECTED != 0 {
+        let was = state.irc_link_why.clone();
+        let old_first = old_uuid.first().map_or("", |s| s.as_str());
+        let new_first = state.dial_uuid.first().map_or("", |s| s.as_str());
+        if live_new == Some(0) {
+            state.irc_link_why.clear();
+        } else if old_first != new_first || (live_old == Some(0) && live_new != Some(0)) {
+            state.irc_link_why = "order".to_string();
+        }
+        if was != state.irc_link_why {
+            link_send(state);
+        }
+    }
     // A local slot matched to its pool entry: the hub learns which entry the
     // link is on (it was told "-" at the dial).
     if let Some(u) = live_new.map(|i| state.dial_uuid[i].clone())
@@ -381,17 +397,14 @@ pub fn servers_rebuild(state: &mut BotState) {
 /// order leaves out (2.5.5: the hubs keep the host under maxperhost there,
 /// or the order is not out yet): `jump` refuses it.
 pub fn entry_outside_order(state: &BotState, host: &str, port: i32) -> bool {
-    if !state.pool_order_known {
-        return false;
-    }
-    match state
-        .pool
-        .iter()
-        .find(|e| !e.s.deleted && e.s.port == port && eq_ic(&e.s.host, host))
-    {
-        Some(e) => !state.pool_order.ids.contains(&e.s.uuid),
-        None => false,
-    }
+    // port 0: `jump <host>` with no port -- any entry on that host the order
+    // leaves out refuses it, whatever the pool's entry order
+    state.pool.iter().any(|e| {
+        !e.s.deleted
+            && (port == 0 || e.s.port == port)
+            && eq_ic(&e.s.host, host)
+            && entry_out_of_order(state, e)
+    })
 }
 
 /// The hourly repeat of the idle line (irc_client::connect).
@@ -413,13 +426,24 @@ pub fn entry_of_slot(state: &BotState, slot: Option<usize>) -> Option<usize> {
     find(state, u)
 }
 
-/// Pool entries the dial list leaves out (deleted excluded), for `servers`.
+/// An entry this bot's R| order leaves out (2.5.5: maxperhost, or a
+/// server added since the last order): never dialed, listed by `servers`.
+fn entry_out_of_order(state: &BotState, e: &PoolEntry) -> bool {
+    state.pool_order_known && !state.pool_order.ids.contains(&e.s.uuid)
+}
+
+pub fn entry_is_eligible(e: &PoolEntry) -> bool {
+    entry_eligible(e)
+}
+
+/// Pool entries the dial list leaves out (deleted excluded), for `servers`:
+/// ineligible ones, and eligible ones outside this bot's R| order.
 pub fn unlisted(state: &BotState, max: usize) -> Vec<usize> {
     state
         .pool
         .iter()
         .enumerate()
-        .filter(|(_, e)| !e.s.deleted && !entry_eligible(e))
+        .filter(|(_, e)| !e.s.deleted && (!entry_eligible(e) || entry_out_of_order(state, e)))
         .map(|(i, _)| i)
         .take(max)
         .collect()
@@ -1101,8 +1125,16 @@ fn link_send(state: &mut BotState) {
         return;
     }
     // 4th field: the server's 005 NETWORK= (bot show), "-" until it is in;
-    // a hub reading three fields stops before it.
-    let payload = format!(
+    // a hub reading three fields stops before it.  5th field (2.5.5): why an
+    // up link is off the order's first.  Only to a 2.5.5+ hub (it sent
+    // CMD_NET_ID): a 2.5.4 hub splits four fields and would read
+    // "<network>|<why>" as a bad NETWORK=.
+    let why = if state.irc_link == "up" && !state.irc_link_why.is_empty() {
+        state.irc_link_why.as_str()
+    } else {
+        "-"
+    };
+    let mut payload = format!(
         "{}|{}|{}|{}",
         POOL_DEFAULT_NET,
         if state.irc_link_entry.is_empty() {
@@ -1117,6 +1149,10 @@ fn link_send(state: &mut BotState) {
             state.isup.network.as_str()
         }
     );
+    if state.hub_netid_seen {
+        payload.push('|');
+        payload.push_str(why);
+    }
     if payload == state.irc_link_sent {
         return;
     }
@@ -1129,6 +1165,11 @@ fn link_send(state: &mut BotState) {
 /// the hub when it takes it.  `entry` None keeps the last one.
 pub fn link_note(state: &mut BotState, link: &str, entry: Option<&str>) {
     state.irc_link = trunc(link, 12).to_string();
+    if link == "up" {
+        state.irc_link_why = state.dial_why.clone();
+    } else {
+        state.irc_link_why.clear();
+    }
     if let Some(e) = entry {
         state.irc_link_entry = trunc(e, POOL_UUID_LEN + 1).to_string();
     }
@@ -1182,6 +1223,55 @@ pub fn pick_slot(state: &BotState, now: i64) -> (Option<usize>, i64) {
         return (Some(i), soonest);
     }
     (lagging, soonest)
+}
+
+/// pool_dial_why(): why this dial is not slot 0, the first server of the
+/// order (2.5.5, CMD_BOT_IRC_LINK field 5): an operator's jump or a bot
+/// move, else what held slot 0 at the pick.  "" = slot 0, or no order to be
+/// off.
+pub fn dial_why(
+    state: &mut BotState,
+    pick: Option<usize>,
+    once: bool,
+    jumped: Option<usize>,
+    now: i64,
+) {
+    let mut w = "";
+    if once || jumped.is_some() {
+        w = if once || state.jump_why.is_empty() {
+            "jump"
+        } else {
+            state.jump_why
+        };
+        if !once && jumped == Some(0) {
+            w = ""; // moved or jumped onto the first
+        }
+    } else if pick.is_some_and(|p| p > 0)
+        && !state.hubs.is_empty()
+        && state.pool_order_known
+        && let Some(b) = state.server_blocks.first()
+    {
+        let gap = i64::from(state.pool_order.gap);
+        let banned = matches!(
+            b.kind,
+            ServerBlockKind::Banned | ServerBlockKind::BannedTemp
+        );
+        w = if b.kind == ServerBlockKind::BannedPerm || (banned && b.until > now) {
+            "banned"
+        } else if b.kind == ServerBlockKind::Throttled && b.until > now {
+            "throttled"
+        } else if b.kind == ServerBlockKind::WrongNet && b.until > now {
+            "wrongnet"
+        } else if gap > 0 && b.last_dial != 0 && now - b.last_dial < gap {
+            "paced"
+        } else if b.last_fail != 0 && now - b.last_fail < POOL_FAIL_AVOID {
+            "failed"
+        } else {
+            ""
+        };
+    }
+    state.jump_why = "";
+    state.dial_why = w.to_string();
 }
 
 /// The hub's new R| order, logged (hub_client.c's 'R' line).
@@ -1250,6 +1340,7 @@ pub fn move_to_entry(state: &mut BotState, entry: &str) -> bool {
     );
     state.current_server_index = to;
     state.jump_slot1 = to + 1;
+    state.jump_why = "move";
     if connected {
         ircf!(state, "QUIT :Moving servers\r\n");
         irc_client::disconnect(state);
@@ -1298,6 +1389,7 @@ pub fn move_to_first(state: &mut BotState) -> bool {
     );
     state.current_server_index = to;
     state.jump_slot1 = to + 1;
+    state.jump_why = "move";
     ircf!(state, "QUIT :Rebalancing servers\r\n");
     irc_client::disconnect(state);
     true
@@ -1358,6 +1450,7 @@ mod tests {
         assert_eq!(r, ["c.x.net", "a.x.net"]);
         assert!(entry_outside_order(&s, "b.x.net", 6667));
         assert!(!entry_outside_order(&s, "a.x.net", 6667));
+        assert!(entry_outside_order(&s, "b.x.net", 0));
         // an empty order (unplaced): nothing to dial
         let mut e = pool_rec::PoolOrder {
             slot: 0,

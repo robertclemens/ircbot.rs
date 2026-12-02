@@ -279,6 +279,7 @@ pub fn disconnect(state: &mut BotState) {
     state.hub_connecting = false;
     state.net_held = false; // CMD_NET_HELD is this link's word only
     state.pool_hub_seen = false; // the next hub proves it keeps a pool afresh
+    state.hub_netid_seen = false; // ...and that it is 2.5.5+ (CMD_NET_ID)
     channel::join_gate_hub_down(state); // hm| is this link's word only
     channel::chan_state_hub_down(state); // the next hub link gets the list afresh
     state.irc_link_sent.clear(); // ...and gets the IRC link state again
@@ -3071,6 +3072,7 @@ fn net_id(state: &mut BotState, payload: &str) {
         return;
     }
     state.net_refused_logged = 0; // a hub took us: the next all-refused round logs
+    state.hub_netid_seen = true; // a 2.5.5+ hub: IRC_LINK field 5, IRC_SRC
     send_irc_src(state);
     if hex == state.net_id && state.net_sealed == sealed {
         return;

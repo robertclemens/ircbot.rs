@@ -898,6 +898,14 @@ pub struct BotState {
     pub irc_link_entry: String,
     /// last CMD_BOT_IRC_LINK to this hub link
     pub irc_link_sent: String,
+    /// why the up link is off the order's first ("" = on it), CMD_BOT_IRC_LINK field 5
+    pub irc_link_why: String,
+    /// why the current dial is not slot 0
+    pub dial_why: String,
+    /// "jump" / "move": who set jump_slot1
+    pub jump_why: &'static str,
+    /// this hub link sent CMD_NET_ID: 2.5.5+
+    pub hub_netid_seen: bool,
     /// last CMD_BOT_CHAN_STATE to this hub link ("" with _at 0 = none)
     pub chan_state_sent: String,
     pub chan_state_sent_at: i64,
@@ -1191,6 +1199,10 @@ impl BotState {
             irc_link: String::new(),
             irc_link_entry: String::new(),
             irc_link_sent: String::new(),
+            irc_link_why: String::new(),
+            dial_why: String::new(),
+            jump_why: "",
+            hub_netid_seen: false,
             chan_state_sent: String::new(),
             chan_state_sent_at: 0,
             pool_order: Default::default(),
