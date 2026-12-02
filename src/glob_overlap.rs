@@ -1,51 +1,61 @@
-//! Glob pattern overlap (glob_overlap.c).  The hub carries an identical
-//! helper.
+//! Glob pattern overlap (glob_overlap.c).  Byte-identical in ircbot.rs and
+//! irchub.rs (docs/modes.md §6.2), and the same rules as the C copies.
 
-/// Longest pattern [`glob_overlap`] will analyse; longer input is reported
-/// as overlapping (fail closed: callers use it to refuse unsafe bans).
+/// Longest pattern [`glob_overlap`] examines.  A longer one is reported as
+/// overlapping (fail closed: it is only ever used to REFUSE a ban).
 pub const GLOB_OVERLAP_MAX: usize = 256;
 
-/// True when at least one string is matched by BOTH glob patterns, where '*'
-/// matches any run (including none) and '?' any one character.  Letters
-/// compare ASCII case-insensitively.  Pure; O(len(a)*len(b)).
-///
-/// ov(i,j): is there a string matched by a[i..] and by b[j..]?
-///   both ended                 -> yes
-///   a[i] == '*'                -> ov(i+1,j)  (star empty)
-///                                 or, if b has a symbol left, ov(i,j+1)
-///                                 (star swallows that symbol of b)
-///   b[j] == '*'                -> symmetric
-///   one ended, other not '*'   -> no
-///   else                       -> symbols compatible and ov(i+1,j+1)
-/// Filled bottom-up in two rolling rows.
+/// ASCII-only fold: a locale must never change what a ban mask protects.
+fn gfold(c: u8) -> u8 {
+    c.to_ascii_lowercase()
+}
+
+/// Pattern-vs-pattern glob overlap: true when at least one string exists that
+/// BOTH patterns match.  '*' matches any run (possibly empty), '?' exactly one
+/// character, everything else compares ASCII case-insensitively.  Pure: no
+/// state, O(len(a) * len(b)) time, memory bounded by GLOB_OVERLAP_MAX.
+/// Over-long input -> true (fail closed).
 pub fn glob_overlap(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let (la, lb) = (a.len(), b.len());
     if la > GLOB_OVERLAP_MAX || lb > GLOB_OVERLAP_MAX {
         return true;
     }
-    let mut next = [0u8; GLOB_OVERLAP_MAX + 2]; // row i+1
-    let mut cur = [0u8; GLOB_OVERLAP_MAX + 2]; // row i
 
-    // Row i = la: a has ended.
-    next[lb] = 1;
-    for j in (0..lb).rev() {
-        next[j] = if b[j] == b'*' { next[j + 1] } else { 0 };
-    }
+    // ov[i][j]: do a[i..] and b[j..] share a string?  Filled from the ends
+    // backwards; only the row below (i+1) and the current row are needed.
+    let mut next = [0u8; GLOB_OVERLAP_MAX + 2];
+    let mut cur = [0u8; GLOB_OVERLAP_MAX + 2];
 
-    for i in (0..la).rev() {
-        cur[lb] = if a[i] == b'*' { next[lb] } else { 0 }; // b ended
-        for j in (0..lb).rev() {
-            cur[j] = if a[i] == b'*' || b[j] == b'*' {
-                next[j] | cur[j + 1]
-            } else if a[i] == b'?' || b[j] == b'?' || a[i].eq_ignore_ascii_case(&b[j]) {
-                next[j + 1]
+    for i in (0..=la).rev() {
+        for j in (0..=lb).rev() {
+            let mut r = 0u8;
+            if i == la && j == lb {
+                r = 1;
             } else {
-                0
-            };
+                let sa = i < la && a[i] == b'*';
+                let sb = j < lb && b[j] == b'*';
+                if sa {
+                    // a's star takes nothing, or swallows b[j] (any element of b).
+                    if next[j] != 0 || (j < lb && cur[j + 1] != 0) {
+                        r = 1;
+                    }
+                }
+                if r == 0 && sb && (cur[j + 1] != 0 || (i < la && next[j] != 0)) {
+                    r = 1;
+                }
+                if r == 0 && i < la && j < lb && !sa && !sb {
+                    let (x, y) = (a[i], b[j]);
+                    if (x == b'?' || y == b'?' || gfold(x) == gfold(y)) && next[j + 1] != 0 {
+                        r = 1;
+                    }
+                }
+            }
+            cur[j] = r;
         }
         std::mem::swap(&mut next, &mut cur);
     }
+    // The last row filled (i == 0) was swapped into `next`.
     next[0] != 0
 }
 

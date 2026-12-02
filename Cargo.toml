@@ -7,6 +7,10 @@ description = "IRC bot with an encrypted hub mesh (safe-Rust port of ircbot.c)"
 license = "MIT"
 publish = false
 
+[lib]
+name = "ircbot"
+path = "src/lib.rs"
+
 [[bin]]
 name = "ircbot"
 path = "src/main.rs"

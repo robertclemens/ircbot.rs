@@ -37,8 +37,13 @@ use crate::consts::*;
 use crate::state::{BotState, S_CONNECTED, SendQ};
 use crate::{irc_client, logm};
 
-/// Monotonic milliseconds since the first call.
+/// Monotonic milliseconds since the first call (the pinned test clock when
+/// one is set: `test-hooks` builds only, see cstr::testclock).
 pub fn mono_ms() -> i64 {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = crate::cstr::testclock::ms() {
+        return ms;
+    }
     static START: OnceLock<Instant> = OnceLock::new();
     let start = START.get_or_init(Instant::now);
     i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX)

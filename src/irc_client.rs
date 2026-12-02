@@ -43,7 +43,39 @@ pub struct IrcConn {
     pub tls: Option<Box<ClientConnection>>,
     rbuf: Vec<u8>,
     wbuf: Vec<u8>,
+    /// test-hooks only: keep what is queued instead of writing it, so a fuzz
+    /// replay takes it all, in order (IrcConn::test_new sets it).
+    #[cfg(feature = "test-hooks")]
+    capture: bool,
 }
+
+/// The testnet's fuzz replays only (feature `test-hooks`, never a release):
+/// a plain link over a socket the harness made that keeps what the bot sends
+/// (nothing is written to the socket: a loopback read would race), and that
+/// output, taken -- so the C and the Rust bot's IRC output can be compared
+/// byte for byte (fuzz plan D5).
+#[cfg(feature = "test-hooks")]
+impl IrcConn {
+    pub fn test_new(sock: mio::net::TcpStream, token: mio::Token) -> IrcConn {
+        IrcConn {
+            sock,
+            token,
+            tls: None,
+            rbuf: Vec::new(),
+            wbuf: Vec::new(),
+            capture: true,
+        }
+    }
+
+    /// Everything a capture link sent so far, in order, kept outside the
+    /// link (a QUIT just before a disconnect is not lost with it).
+    pub fn test_take_written() -> Vec<u8> {
+        std::mem::take(&mut *IRC_CAPTURED.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static IRC_CAPTURED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
 impl IrcConn {
     pub fn is_tls(&self) -> bool {
@@ -55,6 +87,14 @@ impl IrcConn {
             return Err(io::Error::other("send queue overflow"));
         }
         self.wbuf.extend_from_slice(data);
+        #[cfg(feature = "test-hooks")]
+        if self.capture {
+            IRC_CAPTURED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append(&mut self.wbuf);
+            return Ok(());
+        }
         self.flush()
     }
 
@@ -1357,6 +1397,8 @@ fn dial_up(state: &mut BotState) {
         tls: d.tls.take(),
         rbuf: Vec::new(),
         wbuf: Vec::new(),
+        #[cfg(feature = "test-hooks")]
+        capture: false,
     });
     sendq::clear(state); // new link: empty queue, full burst
     chanlive::isupport_reset(state);

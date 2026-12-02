@@ -4,41 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-mod access;
-mod auth;
-mod bot_comms;
-mod botflood;
-// Shared byte for byte with irchub.rs: the hub half (diff) is unused here.
-#[allow(dead_code)]
-mod cfg_delta;
-mod chancfg;
-mod chancmd;
-mod chanenf;
-mod chanflood;
-mod chanlive;
-mod channel;
-mod cli_fmt;
-mod commands;
-mod config;
-mod consts;
-mod crypto;
-mod cstr;
-mod dcc;
-mod elf_needs;
-mod field_codec;
-mod glob_overlap;
-mod hub_client;
-mod irc_client;
-mod irc_parser;
-mod logging;
-mod net;
-mod pool;
-mod pool_rec;
-mod secret;
-mod sendq;
-mod state;
-mod updater;
-
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -48,6 +13,12 @@ use std::time::Duration;
 
 use mio::{Events, Poll};
 use zeroize::Zeroizing;
+
+use ircbot::logm;
+use ircbot::{
+    chanenf, channel, cli_fmt, commands, config, consts, crypto, cstr, dcc, hub_client, irc_client,
+    logging, net, pool_rec, sendq, state, updater,
+};
 
 use cli_fmt as cli;
 use consts::*;

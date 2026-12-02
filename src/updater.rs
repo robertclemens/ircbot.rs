@@ -242,23 +242,26 @@ fn file_url_path(url: &str) -> Option<&str> {
     url.strip_prefix("file://")
 }
 
+/// An empty body is a failed fetch, not a document (matches C `fetch_url`).
 fn fetch(url: &str, limit: u64) -> Option<Vec<u8>> {
-    if let Some(path) = file_url_path(url) {
+    let body = if let Some(path) = file_url_path(url) {
         let meta = std::fs::metadata(path).ok()?;
         if meta.len() > limit {
             return None;
         }
-        return std::fs::read(path).ok();
-    }
-    if !tls_ready() {
-        return None;
-    }
-    let mut resp = agent().get(url).call().ok()?;
-    resp.body_mut()
-        .with_config()
-        .limit(limit)
-        .read_to_vec()
-        .ok()
+        std::fs::read(path).ok()?
+    } else {
+        if !tls_ready() {
+            return None;
+        }
+        let mut resp = agent().get(url).call().ok()?;
+        resp.body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .ok()?
+    };
+    (!body.is_empty()).then_some(body)
 }
 
 fn download(url: &str, path: &str) -> bool {
@@ -1897,12 +1900,14 @@ fn stage_wait(
 /// One stage's download, in the stage's own thread, saying how far it has got.
 fn download_said(id: u64, url: &str, path: &str) -> bool {
     let mut last = -1i64;
-    let mut said = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    // None until the first report, which goes out at once.  (Back-dating
+    // Instant::now() instead panics on a host up for less than that long.)
+    let mut said: Option<std::time::Instant> = None;
     download_with(url, path, &mut |got, total| {
         let pct = (got * 100 / total.max(1)) as i64;
-        if pct != last && said.elapsed().as_secs() >= 2 {
+        if pct != last && said.is_none_or(|t| t.elapsed().as_secs() >= 2) {
             last = pct;
-            said = std::time::Instant::now();
+            said = Some(std::time::Instant::now());
             stage_say(id, "fetching", "", &format!("{pct}%"));
         }
     })

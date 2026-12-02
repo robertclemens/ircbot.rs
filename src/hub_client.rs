@@ -40,6 +40,55 @@ pub struct HubConn {
     /// per frame (that made a burst of frames quadratic).
     roff: usize,
     wbuf: Vec<u8>,
+    /// test-hooks only: keep what is queued instead of writing it, so a fuzz
+    /// replay takes it all, in order (HubConn::test_new sets it).
+    #[cfg(feature = "test-hooks")]
+    capture: bool,
+}
+
+/// The testnet's fuzz replays only (feature `test-hooks`, never a release):
+/// a hub link over a socket the harness made that keeps what the bot sends
+/// (nothing is written to the socket: a loopback read would race), and that
+/// output, taken -- so the C and the Rust bot's hub traffic can be compared
+/// byte for byte (fuzz plan D5).
+#[cfg(feature = "test-hooks")]
+impl HubConn {
+    pub fn test_new(sock: mio::net::TcpStream, token: mio::Token) -> HubConn {
+        HubConn {
+            sock,
+            token,
+            rbuf: Vec::new(),
+            roff: 0,
+            wbuf: Vec::new(),
+            capture: true,
+        }
+    }
+
+    /// Everything a capture link sent so far, in order.  Kept outside the
+    /// link, so what was sent just before a disconnect (a retire ack) is
+    /// not lost with it.
+    pub fn test_take_written() -> Vec<u8> {
+        std::mem::take(&mut *HUB_CAPTURED.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static HUB_CAPTURED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+impl HubConn {
+    /// Write out what is queued (a test-hooks capture link hands it to the
+    /// harness instead: a socket that takes everything at once).
+    fn flush(&mut self) -> std::io::Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if self.capture {
+            HUB_CAPTURED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append(&mut self.wbuf);
+            return Ok(());
+        }
+        net::flush(&mut self.sock, &mut self.wbuf)
+    }
 }
 
 /// The identity key's halves (ed_seed, x_priv).  Falls back to decoding the
@@ -93,7 +142,7 @@ fn send_raw(state: &mut BotState, data: &[u8]) -> bool {
                 Err(std::io::Error::other("send queue overflow"))
             } else {
                 h.wbuf.extend_from_slice(data);
-                net::flush(&mut h.sock, &mut h.wbuf)
+                h.flush()
             }
         }
     };
@@ -3644,6 +3693,8 @@ fn hub_dial_up(state: &mut BotState) {
         rbuf: Vec::new(),
         roff: 0,
         wbuf: Vec::new(),
+        #[cfg(feature = "test-hooks")]
+        capture: false,
     });
     state.hub_connected = true;
     state.hub_authenticated = false;
@@ -3680,10 +3731,7 @@ pub fn handle_event(state: &mut BotState, token: mio::Token, readable: bool, wri
         return;
     }
     if writable {
-        let res = state
-            .hub
-            .as_mut()
-            .map(|h| net::flush(&mut h.sock, &mut h.wbuf));
+        let res = state.hub.as_mut().map(|h| h.flush());
         if let Some(Err(_)) = res {
             disconnect(state);
             return;
