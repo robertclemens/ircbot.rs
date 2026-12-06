@@ -675,10 +675,10 @@ fn on_end_of_who(state: &mut BotState, params: &str) {
         logm!(
             state,
             L_DEBUG,
-            "[OP-REQ] trusted_bots[{}]: {}|{}{}\n",
+            "[OP-REQ] trusted_bots[{}]: {} {}{}\n",
             i,
+            crate::auth::who(state, 'b', &tb.uuid),
             tb.mask,
-            tb.uuid,
             if tb.has_pub { "" } else { " (no key)" }
         );
     }

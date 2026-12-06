@@ -328,7 +328,6 @@ pub fn disconnect(state: &mut BotState) {
     state.hub_connecting = false;
     state.net_held = false; // CMD_NET_HELD is this link's word only
     state.pool_hub_seen = false; // the next hub proves it keeps a pool afresh
-    state.hub_netid_seen = false; // ...and that it is 2.5.5+ (CMD_NET_ID)
     channel::join_gate_hub_down(state); // hm| is this link's word only
     channel::chan_state_hub_down(state); // the next hub link gets the list afresh
     state.irc_link_sent.clear(); // ...and gets the IRC link state again
@@ -402,6 +401,7 @@ pub fn heartbeat(state: &mut BotState) {
     }
     let now = now();
     send_presence(state, false);
+    chan_event_flush_summary(state, now); // D42 summary of a quiet bot (O1)
     if now - state.last_hub_ping_time < 30 {
         return;
     }
@@ -479,7 +479,10 @@ fn link_ord_bump(state: &mut BotState) {
             f.write_all(format!("{v}\n").as_bytes())?;
             f.sync_all()
         })
-        .and_then(|()| std::fs::rename(&tmp, LINK_ORD_FILE));
+        .and_then(|()| std::fs::rename(&tmp, LINK_ORD_FILE))
+        .map(|()| {
+            crate::crypto::fsync_parent(LINK_ORD_FILE);
+        });
     if let Err(e) = res {
         logm!(
             state,
@@ -1644,8 +1647,8 @@ pub fn push_channel(state: &mut BotState, ci: usize) {
 /// One CMD_BOT_IRC_LINK, if this hub link takes them (it sent an N|).
 /// CMD_BOT_IRC_SRC (2.5.5): the address this bot dials IRC from -- its vhost
 /// when it is a literal irc_connect binds (an invalid one is ignored there),
-/// else "-": the hub groups bots by it for maxperhost.  Only to a hub that
-/// sent CMD_NET_ID (2.5.5+).
+/// else "-": the hub groups bots by it for maxperhost.  Sent when the hub's
+/// CMD_NET_ID arrives.
 fn send_irc_src(state: &mut BotState) {
     let v = state.vhost.as_str();
     let src = if !v.is_empty()
@@ -1796,30 +1799,41 @@ pub fn chan_event(
     lim.window[lim.widx] = t;
     lim.widx = (lim.widx + 1) % CHAN_EVENT_WINDOW_MAX;
     let sent = send_frame(state, CMD_CHAN_EVENT, out.as_bytes());
-
-    // The summary of what the limiter held back, once, in its own slot of the
-    // window (so a summary can never itself start a flood).
-    let lim = &mut state.chan_event;
-    if sent && lim.suppressed > 0 {
-        let first = lim.window[lim.widx];
-        if first == 0 || t - first >= CHAN_EVENT_WINDOW_SECS {
-            let sd = format!("{} events suppressed", lim.suppressed);
-            let out = format!(
-                "{}|{}|*|{}",
-                field_codec::escape(&lim.sup_chan),
-                lim.sup_action,
-                sd
-            );
-            if out.len() < MAX_CHAN + 16 + CHAN_EVENT_TARGET_MAX + CHAN_EVENT_DETAIL_MAX + 8 {
-                lim.window[lim.widx] = t;
-                lim.widx = (lim.widx + 1) % CHAN_EVENT_WINDOW_MAX;
-                if send_frame(state, CMD_CHAN_EVENT, out.as_bytes()) {
-                    state.chan_event.suppressed = 0;
-                }
-            }
-        }
+    if sent {
+        chan_event_flush_summary(state, t);
     }
     sent
+}
+
+/// chan_event_flush_summary(): the summary of what the limiter held back,
+/// once, in its own slot of the window (so a summary can never itself start
+/// a flood).  Tried after every sent event and on the heartbeat tick: a bot
+/// that goes quiet still reports what it held back once the window frees
+/// (hardening O1, 2.5.6; it used to wait for the next allowed event).
+fn chan_event_flush_summary(state: &mut BotState, t: i64) {
+    let lim = &mut state.chan_event;
+    if lim.suppressed == 0 {
+        return;
+    }
+    let first = lim.window[lim.widx];
+    if first != 0 && t - first < CHAN_EVENT_WINDOW_SECS {
+        return;
+    }
+    let sd = format!("{} events suppressed", lim.suppressed);
+    let out = format!(
+        "{}|{}|*|{}",
+        field_codec::escape(&lim.sup_chan),
+        lim.sup_action,
+        sd
+    );
+    if out.len() >= MAX_CHAN + 16 + CHAN_EVENT_TARGET_MAX + CHAN_EVENT_DETAIL_MAX + 8 {
+        return;
+    }
+    lim.window[lim.widx] = t;
+    lim.widx = (lim.widx + 1) % CHAN_EVENT_WINDOW_MAX;
+    if send_frame(state, CMD_CHAN_EVENT, out.as_bytes()) {
+        state.chan_event.suppressed = 0;
+    }
 }
 
 /// PURGE|<cutoff>: drop tombstones stamped before cutoff (0: all).  Orphans
@@ -2411,8 +2425,8 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
     let saved_masks = saved(&mut state.mask_records, has_mask_lines);
     let saved_uflags = saved(&mut state.uflag_records, has_access_lines);
     let saved_uchans = saved(&mut state.uchan_records, has_access_lines);
-    // N|/S|: the hub sends its whole pool (a 2.5.4 hub always sends an N|),
-    // so it replaces ours; the old text tells whether anything changed.
+    // N|/S|: the hub sends its whole pool (always with an N|), so it
+    // replaces ours; the old text tells whether anything changed.
     let pool_before = if has_pool_lines {
         let b = pool::format_lines(state);
         pool::clear(state);
@@ -3121,7 +3135,6 @@ fn net_id(state: &mut BotState, payload: &str) {
         return;
     }
     state.net_refused_logged = 0; // a hub took us: the next all-refused round logs
-    state.hub_netid_seen = true; // a 2.5.5+ hub: IRC_LINK field 5, IRC_SRC
     send_irc_src(state);
     if hex == state.net_id && state.net_sealed == sealed {
         return;
@@ -3228,7 +3241,7 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
                 state
                     .hubs
                     .iter()
-                    .position(|h| h.ed_pub_set && h.ed_pub[..] == raw[..])
+                    .position(|h| h.ed_pub_set && crate::crypto::ct_eq(&h.ed_pub[..], &raw[..]))
             });
             match to {
                 // never a hub this bot did not pin itself
@@ -3875,8 +3888,8 @@ fn process_packet(state: &mut BotState, body: &[u8]) {
     }
     if cmd == CMD_PING {
         // A hub keepalive may carry "t|<fnv64hex>", the tree we should hold
-        // (the check that replaced the periodic whole-tree push), and from a
-        // 2.5.4 hub a "c|<sha256hex>" line, the config text we should hold.
+        // (the check that replaced the periodic whole-tree push), and a
+        // "c|<sha256hex>" line, the config text we should hold.
         // Either may be absent; each is its own line.
         if plain.len() > 5 {
             let pl = u32::from_be_bytes([plain[1], plain[2], plain[3], plain[4]]) as usize;

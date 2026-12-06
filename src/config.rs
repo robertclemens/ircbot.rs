@@ -841,6 +841,7 @@ fn write_file(state: &BotState, password: &str) {
         let _ = fs::remove_file(&temp_file);
         return;
     }
+    crypto::fsync_parent(CONFIG_FILE);
     CONFIG_SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -865,14 +866,17 @@ pub fn write_local(state: &BotState, password: &str) {
     write_file(state, password);
 }
 
+/// The kept password in place, no copy (2.5.6): the file write borrows it,
+/// then the hub push (what `write` adds) runs with `&mut`.
 pub fn write_with_state_pass(state: &mut BotState) {
-    let pass = state.startup_pass();
-    write(state, &pass);
+    write_file(state, state.startup_pass());
+    if !state.hubs.is_empty() && state.hub_authenticated {
+        hub_client::push_config(state);
+    }
 }
 
 pub fn write_local_with_state_pass(state: &BotState) {
-    let pass = state.startup_pass();
-    write_local(state, &pass);
+    write_file(state, state.startup_pass());
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +22,7 @@ use ircbot::{
 
 use cli_fmt as cli;
 use consts::*;
-use cstr::{now, trunc_string};
+use cstr::now;
 use state::{
     BotState, ChanStatus, HubEntry, MaskRecord, S_DIE, UserRecord, is_rfc_nick, is_valid_bot_nick,
 };
@@ -43,14 +43,7 @@ fn harden_process() {
 
 /// One line from stdin, without the line ending, cut to `len`-1 bytes.
 fn read_line(len: usize) -> Zeroizing<String> {
-    // Room up front: a read_line that has to grow the String frees the old
-    // allocation unwiped, with the password in it (review 2026-10-25 L1).
-    let mut line = Zeroizing::new(String::with_capacity(4096));
-    if io::stdin().lock().read_line(&mut line).unwrap_or(0) == 0 {
-        return Zeroizing::new(String::new());
-    }
-    let end = line.find(['\r', '\n']).unwrap_or(line.len());
-    Zeroizing::new(trunc_string(&line[..end], len))
+    ircbot::secret::stdin_line(len).unwrap_or_default()
 }
 
 /// Read a password with terminal echo off (plain read when stdin is not a
@@ -138,6 +131,10 @@ fn passfile_create(path: &str, password: &str) -> bool {
     if !ok {
         eprintln!("write {PASS_FILE} failed");
     }
+    if ok && let Err(e) = f.sync_all() {
+        eprintln!("fsync {PASS_FILE}: {e}");
+        ok = false;
+    }
     drop(f);
     if ok {
         ok = match fs::rename(&tmp, path) {
@@ -147,6 +144,9 @@ fn passfile_create(path: &str, password: &str) -> bool {
                 false
             }
         };
+    }
+    if ok {
+        crypto::fsync_parent(path);
     }
     if !ok {
         let _ = fs::remove_file(&tmp);
@@ -591,7 +591,11 @@ fn run_config_wizard() -> io::Result<()> {
     // Standalone only: the hub is authoritative for a|/m| records and would
     // replace them on the first sync.
     if !hub_managed && let Some((name, key, masks)) = admin {
-        let uuid = crypto::gen_uuid_v4().unwrap_or_default();
+        // Fail-secure (hardening F1): no admin uuid from a failed RNG.
+        let Some(uuid) = crypto::gen_uuid_v4() else {
+            cli::err("RAND_bytes failed: no admin uuid, setup stopped (nothing written)");
+            return Ok(());
+        };
         let t = now();
         state.user_records.push(UserRecord {
             uuid: uuid.clone(),
@@ -835,6 +839,7 @@ fn main() {
     daemonize();
 
     let Some(pid_file) = lock_pid_file() else {
+        drop(password); // exit() runs no destructors: wipe it first
         std::process::exit(1)
     };
     let code = run(password, pid_file, self_exe);

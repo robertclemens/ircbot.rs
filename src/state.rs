@@ -904,8 +904,6 @@ pub struct BotState {
     pub dial_why: String,
     /// "jump" / "move": who set jump_slot1
     pub jump_why: &'static str,
-    /// this hub link sent CMD_NET_ID: 2.5.5+
-    pub hub_netid_seen: bool,
     /// last CMD_BOT_CHAN_STATE to this hub link ("" with _at 0 = none)
     pub chan_state_sent: String,
     pub chan_state_sent_at: i64,
@@ -1202,7 +1200,6 @@ impl BotState {
             irc_link_why: String::new(),
             dial_why: String::new(),
             jump_why: "",
-            hub_netid_seen: false,
             chan_state_sent: String::new(),
             chan_state_sent_at: 0,
             pool_order: Default::default(),
@@ -1388,9 +1385,10 @@ impl BotState {
         self.startup_password.set_str(pass);
     }
 
-    /// bot_get_startup_pass(): a wiped-on-drop copy.
-    pub fn startup_pass(&self) -> Zeroizing<String> {
-        self.startup_password.get_str()
+    /// The kept password read in place: the only plaintext copy after
+    /// startup (2.5.6, C passes `state->startup_password` directly).
+    pub fn startup_pass(&self) -> &str {
+        self.startup_password.as_str()
     }
 }
 

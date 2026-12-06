@@ -8,28 +8,137 @@ use MIME::Base64 qw(encode_base64 decode_base64);   # core
 # one actionable line in the irssi window instead of aborting the script with a
 # compile error and an @INC dump.  Functions are called fully qualified, so
 # nothing needs importing into this script's package.
-our $CRYPTX_OK = eval {
-    require Crypt::PK::Ed25519;     # sign / verify
-    require Crypt::PK::X25519;      # ECDH
-    require Crypt::KeyDerivation;   # hkdf
-    require Crypt::AuthEnc::GCM;    # gcm_encrypt_authenticate / gcm_decrypt_verify
-    require Crypt::PRNG;            # random_bytes
-    require Crypt::Digest::SHA256;  # sha256 (fingerprints)
+#
+# Which copy: the newest CryptX that loads, wherever it is.  A user-local
+# install (cpan / cpanm / local::lib into ~/perl5) is often newer than the
+# distro's -- CryptX 0.088+ has a native scrypt, so a passphrase key unlocks
+# in about a second instead of 90+ -- but irssi seldom inherits the shell's
+# PERL5LIB.  So the roots searched are @INC plus $PERL_LOCAL_LIB_ROOT and
+# ~/perl5 (each with its arch dirs, as lib.pm adds them); every CryptX.pm
+# found is tried newest first (a tie keeps the user-local one), and the
+# first whose modules all load wins.  A copy that fails (an XS module built
+# for another perl) is skipped for the next; its reason is kept for the hint.
+our @CRYPTX_MODULES = qw(
+    Crypt::PK::Ed25519 Crypt::PK::X25519 Crypt::KeyDerivation
+    Crypt::AuthEnc::GCM Crypt::PRNG Crypt::Digest::SHA256
+);  # sign/verify, ECDH, hkdf+scrypt, GCM, random_bytes, sha256
+our ($CRYPTX_OK, $CRYPTX_ERR, $CRYPTX_FROM, $CRYPTX_SKIPPED) = (0, '', '', '');
+our @CRYPTX_BLOCKED;   # dirs a file test was refused on (EACCES: AppArmor)
+
+# undef when the file cannot be read; then $! says why (EACCES: AppArmor,
+# which lets a stat through but refuses the open).
+sub _cryptx_version_of {
+    my ($pm) = @_;
+    open my $fh, '<', $pm or return undef;
+    while (my $l = <$fh>) {
+        if ($l =~ /\$VERSION\s*=\s*['"]?([0-9]+(?:\.[0-9_]+)?)/) {
+            (my $v = $1) =~ tr/_//d;
+            close $fh;
+            return $v;
+        }
+    }
+    close $fh;
+    return undef;
+}
+
+sub _cryptx_candidates {
+    require Config;
+    my $arch = $Config::Config{archname};
+    my $ver  = $Config::Config{version};
+    my $home = $ENV{HOME} || (getpwuid($<))[7];
+    my @local;
+    push @local, map { "$_/lib/perl5" } grep { length } split /:/, ($ENV{PERL_LOCAL_LIB_ROOT} || '');
+    push @local, "$home/perl5/lib/perl5" if defined $home && length $home;
+    my (%seen, @dirs);
+    my %local = map { $_ => 1 } @local;
+    require Errno;                  # before any test whose $! is read
+    my $eacces = Errno::EACCES();
+    for my $root (@local, grep { !ref } @INC) {
+        for my $d ("$root/$ver/$arch", "$root/$arch", $root) {
+            next if $seen{$d}++;
+            if (!-f "$d/CryptX.pm") {
+                # a stat refused (EACCES): a copy we cannot see
+                push @CRYPTX_BLOCKED, $d if $! == $eacces && $local{$root};
+                next;
+            }
+            my $v = _cryptx_version_of("$d/CryptX.pm");
+            if (!defined $v && $! == $eacces) {
+                # seen but unreadable: irssi's AppArmor profile stats ~/perl5
+                # and refuses the open, so it could never load
+                push @CRYPTX_BLOCKED, $d if $local{$root};
+                next;
+            }
+            push @dirs, [$d, defined $v ? $v : 0, scalar @dirs];
+        }
+    }
+    # newest first; equal versions keep search order (user-local first)
+    return map { $_->[0] } sort { $b->[1] <=> $a->[1] || $a->[2] <=> $b->[2] } @dirs;
+}
+
+sub _cryptx_forget {
+    for my $k (keys %INC) { delete $INC{$k} if $k =~ m{\A(?:CryptX|Crypt/|Math/BigInt/LTM)} }
+}
+
+sub _cryptx_load {
     require Time::HiRes;            # built-in scrypt time slices (core)
-    1;
-};
-our $CRYPTX_ERR = $CRYPTX_OK ? '' : "$@";
+    # a copy tried after one that failed redefines its pure-perl subs: quiet
+    local $SIG{__WARN__} = sub { warn @_ unless $_[0] =~ /^Subroutine \S+ redefined/ };
+    my @tried;
+    for my $d (_cryptx_candidates()) {
+        my @saved = @INC;
+        unshift @INC, $d;
+        my $ok = eval { require $_ =~ s{::}{/}gr . '.pm' for 'CryptX', @CRYPTX_MODULES; 1 };
+        if ($ok) {
+            # keep $d first: CryptX loads some of its modules lazily
+            @INC = ($d, grep { !(defined $_ && !ref $_ && $_ eq $d) } @saved);
+            $CRYPTX_FROM = "$CryptX::VERSION in $d";
+            $CRYPTX_SKIPPED = join '; ', @tried;
+            return 1;
+        }
+        my ($why) = split /\n/, "$@", 2;
+        push @tried, "$d: " . (defined $why ? $why : '?');
+        @INC = @saved;
+        _cryptx_forget();
+    }
+    # none found (or none loaded): the plain @INC search names the reason
+    my $ok = eval { require $_ =~ s{::}{/}gr . '.pm' for 'CryptX', @CRYPTX_MODULES; 1 };
+    if ($ok) {
+        $CRYPTX_FROM = "$CryptX::VERSION in $INC{'CryptX.pm'}";
+        return 1;
+    }
+    $CRYPTX_ERR = @tried ? $tried[0] : "$@";
+    $CRYPTX_SKIPPED = join '; ', @tried[1 .. $#tried];
+    return 0;
+}
+$CRYPTX_OK = _cryptx_load();
+
+# Ubuntu's irssi AppArmor profile (/etc/apparmor.d/irssi) reads only the
+# system perl dirs and ~/.irssi, and maps no .so from $HOME: a user-local
+# CryptX fails with "Permission denied".  The fix needs root, once.
+sub cryptx_apparmor_hint {
+    return '' if ("$CRYPTX_ERR; $CRYPTX_SKIPPED" !~ /Permission denied/ && !@CRYPTX_BLOCKED)
+              || !-e '/etc/apparmor.d/irssi';
+    return 'bot_auth: irssi\'s AppArmor profile blocks '
+         . (@CRYPTX_BLOCKED ? $CRYPTX_BLOCKED[0] : 'the CryptX in your home')
+         . ' (permission denied).  '
+         . 'Once, as root: add the two lines  owner @{HOME}/perl5/** r,  '
+         . 'owner @{HOME}/perl5/**.so mr,  to /etc/apparmor.d/local/irssi, run  '
+         . 'apparmor_parser -r /etc/apparmor.d/irssi  and restart irssi.';
+}
 
 sub cryptx_hint {
+    my $aa = cryptx_apparmor_hint();
+    return $aa if length $aa;
     # Only "Can't locate X.pm in @INC" means missing.  Anything else is a copy
     # that was found and failed to load (an XS module built for another perl,
     # an older copy shadowing a newer one): say so, with perl's own reason.
-    if ($CRYPTX_ERR !~ /^Can't locate \S+ in \@INC/) {
+    if ($CRYPTX_ERR !~ /Can't locate \S+ in \@INC/) {
         my ($why) = split /\n/, $CRYPTX_ERR, 2;
         $why = '' if !defined $why;
         $why =~ s/\s+at \(eval[^)]*\) line \d+\.?\s*$//;
         $why = substr($why, 0, 300) . '…' if length($why) > 300;
         return 'bot_auth: CryptX is installed but failed to load: ' . $why
+             . (length $CRYPTX_SKIPPED ? "  (also failed: $CRYPTX_SKIPPED)" : '')
              . '  — a copy earlier on @INC is likely broken or built for another '
              . 'perl; check: perl -MCrypt::PK::X25519 -le \'print $INC{"Crypt/PK/X25519.pm"}\'';
     }
@@ -110,7 +219,7 @@ sub cryptx_hint {
 # against that bot's own 'status' output or the hub console's 'bot list' before
 # trusting it for the first time.
 
-our $VERSION = '6.2.0';
+our $VERSION = '6.2.3';
 our %IRSSI = (
     authors     => 'rclemens',
     contact     => '',
@@ -872,7 +981,8 @@ sub _start_unlocking {
                   t0 => Time::HiRes::time(), told => 0);
     _say('bot_auth: unlocking the key with the built-in scrypt (CryptX '
        . ($CryptX::VERSION // '?') . ' has none); this takes a while and irssi '
-       . 'stays usable.');
+       . 'stays usable.  For about a second instead: cpan CryptX (0.088+, '
+       . 'installs to ~/perl5, which this script finds), then /script load again.');
     Irssi::timeout_add_once(10, \&_unlock_tick, undef);
     return '';
 }
@@ -1371,6 +1481,13 @@ eval {
 
     Irssi::print("Bot Authenticator v$VERSION (~A2 / key-based, passwordless) loaded.");
     if ($CRYPTX_OK) {
+        Irssi::print("bot_auth: CryptX $CRYPTX_FROM"
+                   . (scrypt_ok() ? '' : ' (no native scrypt: a passphrase key takes 90 s+ '
+                                  . 'to unlock; CryptX 0.088+ makes it about a second)'));
+        Irssi::print("bot_auth: skipped CryptX copies that failed to load: $CRYPTX_SKIPPED")
+            if length $CRYPTX_SKIPPED;
+        my $aa = cryptx_apparmor_hint();
+        Irssi::print($aa) if length $aa;
         Irssi::print('Set /set bot_auth_keyfile <path> to your .private.b64, '
                    . 'then /botcmd <bot> <command>.');
     } else {

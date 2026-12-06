@@ -430,6 +430,8 @@ mod tests {
     #[test]
     fn full_queue_drops_protection_only_when_lane_2_is_empty() {
         let mut st = BotState::for_test();
+        // held: a slow run (Miri) would otherwise earn credit and drain lines
+        hold(&mut st);
         for i in 0..MAX_SENDQ - 1 {
             enqueue(&mut st, &kick(i));
         }
@@ -519,6 +521,7 @@ mod tests {
         st.sendq.last_ms = i64::MAX;
         assert_eq!(next_ms(&mut st), 0);
         st.sendq.credit_ms = 30;
+        st.sendq.last_ms = i64::MAX; // no credit from the time this test takes
         assert_eq!(next_ms(&mut st), 70);
         set_limits(&mut st, 10, 0);
         st.sendq.credit_ms = 0;

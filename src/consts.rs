@@ -12,7 +12,7 @@ pub const BOT_NAME: &str = "ircbot.rs by trojanman";
 /// made against.
 pub const BOT_VERSION: &str = match option_env!("IRCBOT_VERSION") {
     Some(v) => v,
-    None => "2.5.5",
+    None => "2.5.6",
 };
 pub const PASS_FILE: &str = ".ircbot.pass"; // machine-bound password file
 /// PBKDF2-HMAC-SHA256 rounds for the .ircbot.cnf and .ircbot.pass keys
@@ -61,10 +61,10 @@ pub const UPGRADE_WATCH_SECS: u32 = 20;
 /// channel it held ops in before, opped — at most this long (seconds), then
 /// it reports "ok" anyway with what is missing (bot.h UPGRADE_OPS_WAIT).
 pub const UPGRADE_OPS_WAIT: i64 = 180;
-/// The oldest upgrade target: anything below 2.5.4 cannot link with a 2.5.5
-/// hub (MESH_MIN_VERSION 2.5.4), and below 2.5.0 cannot read this config or
+/// The oldest upgrade target: anything below 2.5.5 cannot link with a 2.5.6
+/// hub (MESH_MIN_VERSION 2.5.5), and below 2.5.0 cannot read this config or
 /// pass file (PBKDF2 600k since 2.5.0; bot.h UPGRADE_TARGET_MIN).
-pub const UPGRADE_TARGET_MIN: &str = "2.5.4";
+pub const UPGRADE_TARGET_MIN: &str = "2.5.5";
 /// How long a staged build's `-selftest` may run before it is killed.
 pub const SELFTEST_TIMEOUT: u64 = 15;
 /// The release tree ROOT; one variant subdirectory below it holds that build's
@@ -388,8 +388,8 @@ pub const CMD_NET_ID: u8 = 0xA1;
 pub const CMD_NET_HELD: u8 = 0xA2;
 /// CMD_BOT_IRC_SRC "<ip>|-": the address this bot dials IRC from, its vhost
 /// (an IPv4/IPv6 literal) or "-" for none (the hub then takes the address
-/// the link comes from).  Bot -> 2.5.5 hub only: sent when CMD_NET_ID
-/// arrives, which a 2.5.4 hub never sends.  Volatile on the hub: maxperhost
+/// the link comes from).  Sent when CMD_NET_ID arrives.  Volatile on the
+/// hub: maxperhost
 /// counts bots by it (irchub server order plan §12).
 pub const CMD_BOT_IRC_SRC: u8 = 0xA4;
 /// s: "every hub refuses" warning interval

@@ -11,9 +11,11 @@ Four interchangeable programs. Any bot works with any hub, and C and Rust hubs p
 | Project | Language | Role |
 |---------|----------|------|
 | [ircbot](https://github.com/robertclemens/ircbot) | C | IRC bot |
-| **[ircbot.rs](https://github.com/robertclemens/ircbot.rs)** | Rust (no `unsafe`) | IRC bot, a 1:1 port of ircbot |
+| **[ircbot.rs](https://github.com/robertclemens/ircbot.rs)** | Rust (`unsafe` forbidden) | IRC bot, a 1:1 port of ircbot |
 | [irchub](https://github.com/robertclemens/irchub) | C | Hub: config sync, mesh, SSH admin console |
-| [irchub.rs](https://github.com/robertclemens/irchub.rs) | Rust (no `unsafe`) | Hub, a 1:1 port of irchub |
+| [irchub.rs](https://github.com/robertclemens/irchub.rs) | Rust (`unsafe` forbidden) | Hub, a 1:1 port of irchub |
+
+`unsafe` forbidden: the compiler refuses `unsafe` anywhere in the Rust repos' own code. The crates they build on are not `unsafe`-free; see *Memory safety* in [ircbot.rs](https://github.com/robertclemens/ircbot.rs#memory-safety) and [irchub.rs](https://github.com/robertclemens/irchub.rs#memory-safety).
 
 ```mermaid
 flowchart LR
@@ -106,6 +108,13 @@ mkdir -p ~/.irssi/scripts && cp utils/ircbot_irssi_auth.pl ~/.irssi/scripts/   #
 ```
 
 [`utils/README.txt`](utils/README.txt) covers setup for each client, passphrases, DCC chat and the protocol. On IRC, `help` lists every command and `help <command>` explains one.
+
+## Memory safety
+
+- **Own code: `unsafe` forbidden.** `unsafe_code = "forbid"` in `Cargo.toml` and `#![forbid(unsafe_code)]` in every crate root (ircbot, keygen, bot_auth): the compiler refuses any `unsafe` block, function or impl in this repository, and `forbid` cannot be relaxed further down.
+- **Dependencies: not `unsafe`-free.** Like nearly every Rust program that talks to the OS or does fast cryptography, ircbot.rs builds on crates that use `unsafe` inside their own code: the OS interfaces (libc, nix, mio, socket2, signal-hook, getrandom, region for `mlock`), the cryptography (graviola for TLS, curve25519-dalek, aes, sha2, zeroize) and a few general-purpose crates (bytes, http, httparse, jiff, once_cell, base64). [cargo-geiger](https://github.com/geiger-rs/cargo-geiger) at 2.5.6 rates ircbot itself 🔒 (forbids `unsafe`, none used); of its 73 dependency crates (compile-time ones included), ☢️ 36 use `unsafe`, ❓ 23 use none but do not forbid it, 🔒 14 forbid it.
+- **No C.** Nothing in ircbot.rs compiles C; graviola's assembly is Rust inline `asm!`, so a build needs only `rustc`.
+- Dependencies are kept few, with default features off, and checked against the RustSec advisory database.
 
 ## Files
 

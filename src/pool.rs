@@ -966,7 +966,12 @@ pub fn netproof_ok(
     by_server: Option<&str>,
     seen: Option<&str>,
 ) {
-    if state.net_check != 3 || !nonce_ok(nonce) || nonce != state.netproof_nonce {
+    // the nonce is our unanswered challenge: compared in constant time
+    if state.net_check != 3
+        || !nonce_ok(nonce)
+        || state.netproof_nonce.len() != NETPROOF_NONCE_HEX
+        || !crate::crypto::ct_eq(nonce.as_bytes(), state.netproof_nonce.as_bytes())
+    {
         return;
     }
     let mine = state.actual_server_name.clone();
@@ -1126,16 +1131,14 @@ fn link_send(state: &mut BotState) {
     }
     // 4th field: the server's 005 NETWORK= (bot show), "-" until it is in;
     // a hub reading three fields stops before it.  5th field (2.5.5): why an
-    // up link is off the order's first.  Only to a 2.5.5+ hub (it sent
-    // CMD_NET_ID): a 2.5.4 hub splits four fields and would read
-    // "<network>|<why>" as a bad NETWORK=.
+    // up link is off the order's first, "-" for none.
     let why = if state.irc_link == "up" && !state.irc_link_why.is_empty() {
         state.irc_link_why.as_str()
     } else {
         "-"
     };
-    let mut payload = format!(
-        "{}|{}|{}|{}",
+    let payload = format!(
+        "{}|{}|{}|{}|{why}",
         POOL_DEFAULT_NET,
         if state.irc_link_entry.is_empty() {
             "-"
@@ -1149,10 +1152,6 @@ fn link_send(state: &mut BotState) {
             state.isup.network.as_str()
         }
     );
-    if state.hub_netid_seen {
-        payload.push('|');
-        payload.push_str(why);
-    }
     if payload == state.irc_link_sent {
         return;
     }

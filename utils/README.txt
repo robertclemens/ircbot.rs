@@ -177,12 +177,22 @@ work on a chat too: paste the line into the chat window.
     /botunlock               enter the passphrase /botlock                forget the unlocked key
     /set bot_auth_passwd_expire 1h                   (passphrase keys, see above)
 
-  Passphrase keys use CryptX's scrypt when it has one (0.088+).  Older CryptX
-  (Ubuntu 26.04 ships 0.087, and its AppArmor profile keeps irssi from
-  loading one installed without root) gets the script's built-in scrypt:
-  about 90 s per unlock for keygen's default settings, run in the background
-  so irssi stays usable; /botcmds typed meanwhile wait for it.  A longer
-  bot_auth_passwd_expire means fewer unlocks.
+  Passphrase keys use CryptX's scrypt when it has one (0.088+): about a
+  second per unlock.  Older CryptX (Ubuntu 26.04 ships 0.087) gets the
+  script's built-in scrypt: about 90 s per unlock for keygen's default
+  settings, run in the background so irssi stays usable; /botcmds typed
+  meanwhile wait for it.  A longer bot_auth_passwd_expire means fewer unlocks.
+
+  Which CryptX: the script loads the newest copy that works, from @INC,
+  $PERL_LOCAL_LIB_ROOT or ~/perl5 (where `cpan CryptX` installs without
+  root), so irssi needs no PERL5LIB.  A copy that fails to load is skipped
+  for the next one, and the load banner names the copy in use.  Ubuntu's
+  irssi AppArmor profile blocks ~/perl5; the script says so and falls back
+  to the system copy.  To allow it, once, as root:
+
+    printf 'owner @{HOME}/perl5/** r,\nowner @{HOME}/perl5/**.so mr,\n' \
+        >> /etc/apparmor.d/local/irssi
+    apparmor_parser -r /etc/apparmor.d/irssi          (then restart irssi)
 
 
 

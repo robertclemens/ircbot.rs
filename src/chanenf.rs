@@ -2023,6 +2023,8 @@ mod tests {
     /// (nick, hostmask); alice's host is a trusted bot.
     fn chan_state(members: &[(String, String)]) -> BotState {
         let mut st = BotState::for_test();
+        // held: queued lines stay put however long the test takes (Miri)
+        crate::sendq::hold(&mut st);
         st.trusted_bots.push(TrustedBot {
             mask: "alice!u@good.host".into(),
             uuid: "33333333-3333-4333-8333-333333333333".into(),
