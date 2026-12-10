@@ -672,6 +672,11 @@ fn lock_pid_file() -> Option<fs::File> {
         .open(PID_FILE)
         .ok()?;
     if f.try_lock().is_err() {
+        // Started by the production cron line: stamp the running node's pid
+        // file, its proof that cron fires (cron_tick).
+        if std::env::var_os("IRC_CRON").is_some_and(|v| v == "1") {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
         let mut existing = String::new();
         let _ = f.read_to_string(&mut existing);
         let existing = existing.lines().next().unwrap_or("");
@@ -881,7 +886,12 @@ fn selftest() -> i32 {
     let mut state = BotState::new(registry);
     config::READ_ONLY.store(true, Ordering::Relaxed);
     if !config::load(&mut state, &password, CONFIG_FILE) {
-        return fail("the config did not load (see the log)");
+        let why = config::refusal();
+        return fail(if why.is_empty() {
+            "the config did not load (see the log)"
+        } else {
+            &why
+        });
     }
     println!(
         "selftest: OK ircbot {BOT_VERSION} {}",
@@ -904,7 +914,12 @@ fn identity(password: Zeroizing<String>) -> i32 {
     let mut state = BotState::new(registry);
     config::READ_ONLY.store(true, Ordering::Relaxed);
     if !config::load(&mut state, &password, CONFIG_FILE) {
-        eprintln!("Cannot load {CONFIG_FILE} (wrong password?).");
+        let why = config::refusal();
+        if why.is_empty() {
+            eprintln!("Cannot load {CONFIG_FILE} (wrong password?).");
+        } else {
+            eprintln!("Cannot load {why}");
+        }
         return 1;
     }
     drop(password);
@@ -998,6 +1013,7 @@ fn run(password: Zeroizing<String>, pid_file: fs::File, self_exe: String) -> i32
             hub_client::send_presence(&mut state, true);
         }
         updater::standalone_tick(&mut state);
+        updater::tidy_tick(&state, &exe);
         hub_client::stage_tick(&mut state);
 
         // Lines wait in the send queue and pacing will allow one: wake as soon

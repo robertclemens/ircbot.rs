@@ -25,7 +25,10 @@ pub const PID_FILE: &str = ".ircbot.pid";
 /// Phase 4 (presence v2 J): a monotonic counter bumped and persisted each time
 /// the bot links to a hub, reported in CMD_BOT_PRESENCE so a moved bot's two
 /// sightings are ordered by this, not the hubs' clocks (fallback for old bots).
-pub const LINK_ORD_FILE: &str = ".ircbot.linkord";
+pub const LINK_ORD_FILE: &str = ".ircbot.epoch";
+/// 2.5.6: the counter's file was .ircbot.linkord; read once when the new one
+/// is missing, removed after the first write of LINK_ORD_FILE.
+pub const LINK_ORD_FILE_OLD: &str = ".ircbot.linkord";
 pub const SALT_SIZE: usize = 16;
 /// The log FILE is off by default: a production bot writes nothing to disk
 /// until `setlog` (l| in the config) turns it on.  The in-memory ring that
@@ -46,6 +49,11 @@ pub const UPGRADE_MARKER_FILE: &str = ".ircbot.upgrade";
 /// Retained previous binary/config, kept (not deleted) after a hub-driven
 /// upgrade so CMD_UPGRADE_ABORT can put the node back.
 pub const UPGRADE_PREV_SUFFIX: &str = ".prev";
+/// How long an upgrade's leftovers stay (<exe>.prev, .ircbot.cnf.prev — what
+/// an abort and the failback restore — and any .upgrade.stage.old.*): from the
+/// newest of them, then updater::tidy_tick removes them once no upgrade runs
+/// here (bot.h UPGRADE_TIDY_SECS).
+pub const UPGRADE_TIDY_SECS: i64 = 7 * 86400;
 /// How long a CMD_UPGRADE_PREPARE stays commitable.
 pub const UPGRADE_PREPARE_TTL: i64 = 900;
 /// Per-transfer budget (seconds) for the manifest read a PREPARE answer
@@ -65,6 +73,22 @@ pub const UPGRADE_OPS_WAIT: i64 = 180;
 /// hub (MESH_MIN_VERSION 2.5.5), and below 2.5.0 cannot read this config or
 /// pass file (PBKDF2 600k since 2.5.0; bot.h UPGRADE_TARGET_MIN).
 pub const UPGRADE_TARGET_MIN: &str = "2.5.5";
+/// Config version line (irchub/docs/plans/2026-12-06_config_version_plan.md):
+/// every config starts "cv|<product>|<writer>|<min_reader>" and config::load checks it
+/// before any line is parsed.  CFG_READ_FLOOR is the oldest writer this build
+/// reads: the newest MIN_FROM floor below BOT_VERSION, raised with every legacy
+/// removal.  CFG_MIN_READER goes into every config this build writes and never
+/// exceeds CFG_READ_FLOOR, so a build an upgrade fails back to reads it.
+/// CFG_VERSION_LINE_SINCE: the first version that writes the line; a config
+/// without one predates it and is refused once the floor reaches it (bot.h).
+pub const CFG_READ_FLOOR: &str = "2.5.5";
+pub const CFG_MIN_READER: &str = "2.5.5";
+pub const CFG_VERSION_LINE_SINCE: &str = "2.5.6";
+pub const CFG_VERSION_MAX: usize = 15; // "NNNNN.NNNNN.NNN"
+/// The line's first field: a config of the other program (renamed or copied)
+/// is refused before anything in it is read or written.
+pub const CFG_PRODUCT: &str = "ircbot";
+pub const CFG_PRODUCT_MAX: usize = 6;
 /// How long a staged build's `-selftest` may run before it is killed.
 pub const SELFTEST_TIMEOUT: u64 = 15;
 /// The release tree ROOT; one variant subdirectory below it holds that build's

@@ -296,9 +296,181 @@ pub fn key_forget() {
 /// owns, whatever migration it would otherwise do.
 pub static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The products a version line may name: this one and the other program's,
+/// whose config a renamed or copied file would be (cfg_product_known in C).
+fn cfg_product_known(p: &str) -> bool {
+    p == "ircbot" || p == "irchub"
+}
+
+/// "N.N.N", digits only, at most CFG_VERSION_MAX bytes.
+fn cfg_version_valid(v: &str) -> bool {
+    v.len() <= CFG_VERSION_MAX
+        && v.split('.').count() == 3
+        && v.split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The last refusal of version_check, one line: the file, the reason and both
+/// sides (binary and config, product + version).  -selftest's FAIL line and
+/// -id print it; empty after a load it did not refuse (C g_cfg_refusal).
+static REFUSAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn refusal() -> String {
+    REFUSAL.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn refusal_set(msg: String) {
+    if let Ok(mut g) = REFUSAL.lock() {
+        *g = msg;
+    }
+}
+
+/// The version line as the summary shows it: printable ASCII only, else
+/// "(unprintable)" (it is decrypted config text; C cfg_line_show).
+fn cfg_line_show(first: &str) -> String {
+    let cap = 3 + CFG_PRODUCT_MAX + 1 + 2 * CFG_VERSION_MAX + 2;
+    if first.len() < cap && first.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        first.to_string()
+    } else {
+        "(unprintable)".to_string()
+    }
+}
+
+/// A refusal goes to the log, and on a start to stderr: the person who copied a
+/// binary in front of a config reads the terminal, not the log.  -selftest and
+/// -id (READ_ONLY) print the refusal() line instead, first, so the updater's
+/// capture of the selftest output holds it.
+fn cfg_version_refuse(state: &BotState, msg: &str) {
+    logm!(state, L_INFO, "[CFG] {}\n", msg);
+    if !READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("[CFG] {}", msg);
+    }
+}
+
+/// The config version gate (plan §3): run on the decrypted plaintext before
+/// any line is parsed or migrated.  false = refuse; the caller drops the
+/// plaintext and leaves the file alone (config.c config_version_check).
+fn version_check(state: &BotState, filename: &str, text: &str) -> bool {
+    use crate::updater::version_cmp;
+    use std::cmp::Ordering;
+    refusal_set(String::new());
+    let first = crate::cstr::until_nul(text.split('\n').next().unwrap_or(""));
+    let first = first.strip_suffix('\r').unwrap_or(first);
+    let Some(body) = first.strip_prefix("cv|") else {
+        if text.contains("\ncv|") {
+            cfg_version_refuse(
+                state,
+                &format!("{filename}: its version line is not the first line; refusing to load it"),
+            );
+            refusal_set(format!(
+                "{filename}: version line is not the first line: binary {CFG_PRODUCT} {BOT_VERSION}"
+            ));
+            return false;
+        }
+        if version_cmp(CFG_READ_FLOOR, CFG_VERSION_LINE_SINCE) != Ordering::Less {
+            cfg_version_refuse(
+                state,
+                &format!(
+                    "{filename} was written before {CFG_VERSION_LINE_SINCE}; this build (ircbot \
+                 {BOT_VERSION}) reads configs from {CFG_READ_FLOOR} on: run {CFG_READ_FLOOR} \
+                 first, then this build"
+                ),
+            );
+            refusal_set(format!(
+                "{filename}: no version line (written before {CFG_VERSION_LINE_SINCE}): binary {CFG_PRODUCT} {BOT_VERSION} reads configs from {CFG_READ_FLOOR}"
+            ));
+            return false;
+        }
+        logm!(
+            state,
+            L_INFO,
+            "[CFG] {} has no version line (written before {}): read as before; the next write adds it.\n",
+            filename,
+            CFG_VERSION_LINE_SINCE
+        );
+        return true;
+    };
+    // cv|<product>|<writer>|<min_reader>: the product first, so a config of
+    // the other program is refused before its versions mean anything here
+    let mut f = body.splitn(3, '|');
+    let fields = (f.next(), f.next(), f.next());
+    let (product, writer, reader) = match fields {
+        (Some(p), Some(w), Some(r))
+            if first.len() < 3 + CFG_PRODUCT_MAX + 1 + 2 * CFG_VERSION_MAX + 2
+                && cfg_product_known(p)
+                && cfg_version_valid(w)
+                && cfg_version_valid(r) =>
+        {
+            (p, w, r)
+        }
+        _ => {
+            cfg_version_refuse(
+                state,
+                &format!("{filename}: malformed version line; refusing to load it"),
+            );
+            refusal_set(format!(
+                "{filename}: malformed version line: binary {CFG_PRODUCT} {BOT_VERSION}, config {}",
+                cfg_line_show(first)
+            ));
+            return false;
+        }
+    };
+    if product != CFG_PRODUCT {
+        cfg_version_refuse(
+            state,
+            &format!(
+                "{filename} is an {product} config, not an {CFG_PRODUCT} one (a renamed or \
+             copied file?); refusing to load it"
+            ),
+        );
+        refusal_set(format!(
+            "{filename}: product mismatch: binary {CFG_PRODUCT} {BOT_VERSION}, config {product} {writer} (min reader {reader})"
+        ));
+        return false;
+    }
+    if version_cmp(writer, CFG_READ_FLOOR) == Ordering::Less {
+        cfg_version_refuse(
+            state,
+            &format!(
+                "{filename} was written by ircbot {writer}; this build ({BOT_VERSION}) reads \
+             configs written by {CFG_READ_FLOOR} or newer: run {CFG_READ_FLOOR} first (a \
+             hub's upgrade start takes the steps), then this build"
+            ),
+        );
+        refusal_set(format!(
+            "{filename}: config too old: binary {CFG_PRODUCT} {BOT_VERSION} reads configs from {CFG_READ_FLOOR}, config {product} {writer} (min reader {reader})"
+        ));
+        return false;
+    }
+    if version_cmp(reader, BOT_VERSION) == Ordering::Greater {
+        cfg_version_refuse(
+            state,
+            &format!(
+                "{filename} was written by ircbot {writer} and needs ircbot {reader} or \
+             newer; this build is {BOT_VERSION}"
+            ),
+        );
+        refusal_set(format!(
+            "{filename}: binary too old: binary {CFG_PRODUCT} {BOT_VERSION}, config {product} {writer} needs {reader} or newer"
+        ));
+        return false;
+    }
+    if version_cmp(writer, BOT_VERSION) == Ordering::Greater {
+        logm!(
+            state,
+            L_INFO,
+            "[CFG] {} was written by the newer ircbot {}: lines this build does not know go at its next write.\n",
+            filename,
+            writer
+        );
+    }
+    true
+}
+
 /// config_load(): false when the file is missing, does not decrypt, or lacks
 /// a nick, server or ident.
 pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
+    refusal_set(String::new());
     if let Ok(md) = fs::metadata(filename) {
         let mode = md.permissions().mode();
         if mode & 0o177 != 0 {
@@ -316,6 +488,10 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
     };
     let text = Zeroizing::new(String::from_utf8_lossy(&plaintext).into_owned());
     drop(plaintext);
+    if !version_check(state, filename, &text) {
+        key_forget();
+        return false;
+    }
 
     for raw in text.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -658,6 +834,10 @@ fn load_hub_line(state: &mut BotState, data: &str) {
 fn serialize(state: &BotState) -> Option<Zeroizing<String>> {
     let mut out = Zeroizing::new(String::with_capacity(4096));
     let mut push = |s: &str| out.push_str(s);
+    // first, always: version_check reads line one
+    push(&format!(
+        "cv|{CFG_PRODUCT}|{BOT_VERSION}|{CFG_MIN_READER}\n"
+    ));
     push(&format!("n|{}\n", field_codec::escape(&state.target_nick)));
     for s in &state.local_servers {
         push(&format!("s|{s}\n"));

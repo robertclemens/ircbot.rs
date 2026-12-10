@@ -439,7 +439,16 @@ pub fn sync_hostmask(state: &mut BotState) {
 /// Phase 4 (presence v2 J): read the persisted link-order counter (C
 /// `hub_client_link_ord_read`): its first line, 0 when absent or unreadable.
 fn link_ord_read(state: &mut BotState) -> u64 {
-    let Ok(s) = std::fs::read_to_string(LINK_ORD_FILE) else {
+    let (path, read) = match std::fs::read_to_string(LINK_ORD_FILE) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (
+                LINK_ORD_FILE_OLD,
+                std::fs::read_to_string(LINK_ORD_FILE_OLD),
+            ) // pre-2.5.6 name
+        }
+        r => (LINK_ORD_FILE, r),
+    };
+    let Ok(s) = read else {
         return 0;
     };
     match s.lines().next().unwrap_or("").parse::<u64>() {
@@ -451,7 +460,7 @@ fn link_ord_read(state: &mut BotState) -> u64 {
                 state,
                 L_INFO,
                 "[HUB] {} unreadable: link-order counter restarts\n",
-                LINK_ORD_FILE
+                path
             );
             0
         }
@@ -482,6 +491,7 @@ fn link_ord_bump(state: &mut BotState) {
         .and_then(|()| std::fs::rename(&tmp, LINK_ORD_FILE))
         .map(|()| {
             crate::crypto::fsync_parent(LINK_ORD_FILE);
+            let _ = std::fs::remove_file(LINK_ORD_FILE_OLD); // carried over: the old name goes
         });
     if let Err(e) = res {
         logm!(
