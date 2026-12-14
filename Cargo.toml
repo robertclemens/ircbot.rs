@@ -55,7 +55,7 @@ ctr = "0.10"
 # rustls runs on the graviola provider: pure Rust with Rust-level asm, no C
 # and no cc(1) at build time, so the self-updater's rebuild needs only rustc.
 # graviola is x86_64/aarch64 only and asserts on its required CPU features.
-mio = { version = "1", features = ["os-poll", "net"] }
+mio = { version = "1", default-features = false, features = ["os-poll", "net"] }
 socket2 = "0.6"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = "0.4"
