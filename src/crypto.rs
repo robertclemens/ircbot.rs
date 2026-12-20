@@ -16,9 +16,8 @@
 
 use aes_gcm::aead::{AeadInOut, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
-use base64::engine::DecodePaddingMode;
-use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
-use base64::{Engine, alphabet};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
@@ -94,14 +93,17 @@ pub fn gcm_encrypt_detached(
     pt: &[u8],
 ) -> Option<(Vec<u8>, [u8; GCM_TAG_LEN])> {
     let c = cipher(key)?;
-    let mut buf = pt.to_vec();
+    // Zeroizing until the encryption succeeds: an error path drops the
+    // plaintext copy wiped.  On success the allocation (now ciphertext)
+    // is moved out, not copied.
+    let mut buf = Zeroizing::new(pt.to_vec());
     let nonce = Nonce::try_from(&iv[..]).ok()?;
     let tag = c
         .encrypt_inout_detached(&nonce, aad, buf.as_mut_slice().into())
         .ok()?;
     let mut t = [0u8; GCM_TAG_LEN];
     t.copy_from_slice(&tag);
-    Some((buf, t))
+    Some((std::mem::take(&mut *buf), t))
 }
 
 /// Inverse of [`gcm_encrypt_detached`]; None on a bad tag (nothing is
@@ -236,20 +238,62 @@ pub fn b64_encode(data: &[u8]) -> String {
     STANDARD.encode(data)
 }
 
-const LENIENT: GeneralPurpose = GeneralPurpose::new(
-    &alphabet::STANDARD,
-    GeneralPurposeConfig::new()
-        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
-        .with_decode_allow_trailing_bits(true),
-);
-
-/// Base64 decode, tolerant of missing padding like the OpenSSL BIO it
-/// replaces.  None for empty output or invalid characters.
+/// Base64 decode as the C bot does it (`base64_decode`: whitespace skipped,
+/// missing padding restored, then OpenSSL's `EVP_DecodeBlock`, whose rules are
+/// kept exactly: '=' counts as a zero digit anywhere and the last two '=' are
+/// cut off the result).  None for empty output or invalid characters.
 pub fn b64_decode(s: &str) -> Option<Zeroizing<Vec<u8>>> {
-    let v = Zeroizing::new(LENIENT.decode(s.as_bytes()).ok()?);
-    if v.is_empty() {
+    // C `base64_decode` (review CR-2): whitespace (space, tab, CR, LF) is
+    // skipped, missing padding restored, anything else invalid refused.  A
+    // padded input must be a whole number of quads.
+    let mut clean: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(s.len() + 3));
+    let mut has_pad = false;
+    for &c in s.as_bytes() {
+        if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        has_pad |= c == b'=';
+        clean.push(c);
+    }
+    if clean.is_empty() || (clean.len() % 4 == 1 && !has_pad) {
         return None;
     }
+    if !has_pad {
+        while !clean.len().is_multiple_of(4) {
+            clean.push(b'=');
+        }
+    }
+    if !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let digit = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some(u32::from(c - b'A')),
+            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            b'=' => Some(0),
+            _ => None,
+        }
+    };
+    let mut v = Zeroizing::new(Vec::with_capacity(clean.len() / 4 * 3));
+    for q in clean.as_chunks::<4>().0 {
+        let mut n = 0u32;
+        for &c in q {
+            n = (n << 6) | digit(c)?;
+        }
+        v.extend_from_slice(&n.to_be_bytes()[1..]);
+    }
+    // C counts '=' in the last two places only; a result no longer than that
+    // is refused
+    let n = clean.len();
+    let pads = usize::from(clean[n - 1] == b'=') + usize::from(n >= 2 && clean[n - 2] == b'=');
+    if v.len() <= pads {
+        return None;
+    }
+    let keep = v.len() - pads;
+    v.truncate(keep);
     Some(v)
 }
 
@@ -507,6 +551,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn b64_decode_matches_c() {
+        // expected values are the C bot's base64_decode (OpenSSL EVP_DecodeBlock)
+        let hex = |v: Option<Zeroizing<Vec<u8>>>| -> String {
+            v.map_or("FAIL".to_string(), |v| {
+                v.iter().map(|b| format!("{b:02x}")).collect()
+            })
+        };
+        assert_eq!(hex(b64_decode("QUJD")), "414243");
+        assert_eq!(hex(b64_decode("QUJD\n")), "414243");
+        assert_eq!(hex(b64_decode("Q U\tJ\rD")), "414243");
+        assert_eq!(hex(b64_decode("QUI")), "4142");
+        assert_eq!(hex(b64_decode("QUI=")), "4142");
+        assert_eq!(hex(b64_decode("QQ")), "41");
+        assert_eq!(hex(b64_decode("QQ==")), "41");
+        assert_eq!(hex(b64_decode("Q")), "FAIL");
+        assert_eq!(hex(b64_decode("Q===")), "40");
+        assert_eq!(hex(b64_decode("A===")), "00");
+        assert_eq!(hex(b64_decode("AB=")), "FAIL");
+        assert_eq!(hex(b64_decode("AB==")), "00");
+        assert_eq!(hex(b64_decode("AB")), "00");
+        assert_eq!(hex(b64_decode("ABC")), "0010");
+        assert_eq!(hex(b64_decode("ABC=")), "0010");
+        assert_eq!(hex(b64_decode("AB=C")), "0010");
+        assert_eq!(hex(b64_decode("=QUJD")), "FAIL");
+        assert_eq!(hex(b64_decode("QU=D")), "4140");
+        assert_eq!(hex(b64_decode("QUJD====")), "41424300");
+        assert_eq!(hex(b64_decode("QUJDRA==")), "41424344");
+        assert_eq!(hex(b64_decode("QUJDRA")), "41424344");
+        assert_eq!(hex(b64_decode("QUJDR")), "FAIL");
+        assert_eq!(hex(b64_decode("")), "FAIL");
+        assert_eq!(hex(b64_decode("  ")), "FAIL");
+        assert_eq!(hex(b64_decode("====")), "00");
+        assert_eq!(hex(b64_decode("=")), "FAIL");
+        assert_eq!(hex(b64_decode("@@@@")), "FAIL");
+        assert_eq!(hex(b64_decode("AAAA")), "000000");
+        assert_eq!(hex(b64_decode("AAA=")), "0000");
+        assert_eq!(hex(b64_decode("AAA")), "0000");
+        assert_eq!(hex(b64_decode("A")), "FAIL");
+        assert_eq!(hex(b64_decode("QUJD=")), "FAIL");
+        assert_eq!(hex(b64_decode("QU JD==")), "FAIL");
+        assert_eq!(hex(b64_decode("QUJD\n\n")), "414243");
+        assert_eq!(hex(b64_decode("QUJDQUJD")), "414243414243");
+        assert_eq!(hex(b64_decode("QUJDQQ==QUJD")), "414243410000414243");
+    }
+
+    #[test]
     fn gcm_roundtrip_and_tamper() {
         let key = [7u8; 32];
         let f = gcm_seal(&key, b"aad", b"hello").unwrap();
@@ -548,7 +638,7 @@ mod tests {
         assert!(rk.is_some());
         // Wrong sender key, wrong label, wrong AAD all fail.
         assert!(open(&r_x, &r_x_pub, Some(&r_x_pub), A2S_LABEL, b"ctx", &f).is_none());
-        assert!(open(&r_x, &r_x_pub, Some(&s_x_pub), A2_LABEL, b"ctx", &f).is_none());
+        assert!(open(&r_x, &r_x_pub, Some(&s_x_pub), "ircbot-A2-v1", b"ctx", &f).is_none());
         assert!(open(&r_x, &r_x_pub, Some(&s_x_pub), A2S_LABEL, b"ctX", &f).is_none());
         let rk = rk.unwrap();
         let rf = reply_seal(&rk, b"r", b"0:0:hi").unwrap();

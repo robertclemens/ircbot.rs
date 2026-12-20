@@ -1,6 +1,6 @@
 //! Socket plumbing shared by the IRC, hub and DCC links: poll tokens,
-//! blocking connect with a timeout (optionally from the VHOST address), and
-//! non-blocking buffered reads and writes for the mio loop.
+//! non-blocking connects (optionally from the VHOST address), and buffered reads
+//! and writes for the mio loop. Callers handle connect timeouts in their dial ticks.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};

@@ -32,6 +32,7 @@
 
 use std::sync::OnceLock;
 use std::time::Instant;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::consts::*;
 use crate::state::{BotState, S_CONNECTED, SendQ};
@@ -54,7 +55,10 @@ pub fn mono_ms() -> i64 {
 pub fn clear(state: &mut BotState) {
     let q = &mut state.sendq;
     for lane in &mut q.q {
-        lane.clear();
+        // wiped as they go: a line can carry a channel key (SQ-2)
+        for mut l in lane.drain(..) {
+            l.zeroize();
+        }
     }
     q.total = 0;
     q.credit_ms = q.burst * q.interval_ms;
@@ -126,7 +130,7 @@ fn mode_is_query(line: &[u8]) -> bool {
 }
 
 /// SENDQ_LANE_* for a finished line.
-pub fn lane_of(line: &[u8]) -> usize {
+fn lane_of(line: &[u8]) -> usize {
     let vl = line
         .iter()
         .take_while(|&&c| c != b' ' && c != b'\r' && c != b'\n')
@@ -146,10 +150,12 @@ pub fn lane_of(line: &[u8]) -> usize {
     SENDQ_LANE_REST
 }
 
-fn lane_pop(q: &mut SendQ, lane: usize) -> Option<Vec<u8>> {
+/// The popped line is wiped when dropped: it can carry a channel key (JOIN
+/// #c key, MODE +k) (SQ-2, C `line_free`).
+fn lane_pop(q: &mut SendQ, lane: usize) -> Option<Zeroizing<Vec<u8>>> {
     let s = q.q[lane].pop_front()?;
     q.total -= 1;
-    Some(s)
+    Some(Zeroizing::new(s))
 }
 
 /// Make room for one more line of `lane`.  False: the new line is the one to
@@ -171,6 +177,31 @@ fn make_room(state: &mut BotState, lane: usize) -> bool {
     true
 }
 
+/// Where a cut of `s[..len]` must end so no UTF-8 character is split: `len`,
+/// or the start of a trailing lead byte whose sequence runs past `len`.  C
+/// `utf8_cut`.
+fn utf8_cut(s: &[u8], len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let mut i = len - 1;
+    let mut back = 0;
+    while i > 0 && back < 3 && (s[i] & 0xC0) == 0x80 {
+        i -= 1;
+        back += 1;
+    }
+    let need = match s[i] {
+        0xF0..=0xF7 => 4,
+        0xE0..=0xEF => 3,
+        0xC0..=0xDF => 2,
+        _ => 1,
+    };
+    if i + need > len { i } else { len }
+}
+
+/// The second of the last "line cut" debug note.
+static CUT_SAID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 /// Queue one finished line (ends in CRLF).  Lane by verb: PONG / registration
 /// -> proto, MODE changes / KICK -> protection, the rest -> other.  Drains at
 /// once while credit lasts.  Returns len, or -1 when it had to be dropped.
@@ -183,7 +214,27 @@ pub fn enqueue(state: &mut BotState, line: &[u8]) -> i32 {
 
     // An IRC line is at most 512 bytes with CRLF; the server would cut it
     // there anyway.  Cutting here bounds what the queue can hold.
-    let body = (len - 2).min(SENDQ_LINE_MAX);
+    let mut body = len - 2;
+    if body > SENDQ_LINE_MAX {
+        // never ends in half a UTF-8 character; one debug line, not a flood (SQ-1)
+        body = utf8_cut(line, SENDQ_LINE_MAX);
+        let nowt = crate::cstr::now();
+        if CUT_SAID.swap(nowt, std::sync::atomic::Ordering::Relaxed) != nowt {
+            let vl = line
+                .iter()
+                .take_while(|&&c| c != b' ' && c != b'\r' && c != b'\n')
+                .count()
+                .min(16);
+            let verb = String::from_utf8_lossy(&line[..vl]).into_owned();
+            logm!(
+                state,
+                L_DEBUG,
+                "[SENDQ] A {} line over {} bytes was cut\n",
+                verb,
+                SENDQ_LINE_MAX
+            );
+        }
+    }
     // The sweep asks for the same KICK / MODE again while the first is still
     // waiting for its turn: one copy in the queue is enough.
     if lane == SENDQ_LANE_PROT
@@ -246,6 +297,14 @@ struct ModeItem {
     has_arg: bool,
 }
 
+/// The argument may be a channel key (+k): wiped on every drop, including an
+/// item parsed and then left behind at a `break` in take_protection.
+impl Drop for ModeItem {
+    fn drop(&mut self) {
+        self.arg.zeroize();
+    }
+}
+
 /// "MODE <chan> <+|-><letter> [arg]\r\n" for a letter we know the argument
 /// rule of.  Anything else is sent as it stands.
 fn mode_item_parse(line: &[u8]) -> Option<ModeItem> {
@@ -303,7 +362,7 @@ fn mode_item_parse(line: &[u8]) -> Option<ModeItem> {
 /// Build the line to send from lane 1's head, packing following
 /// single-change MODEs for the same channel.  Pops what it uses.  The result
 /// ends in CRLF.
-fn take_protection(state: &mut BotState) -> Option<Vec<u8>> {
+fn take_protection(state: &mut BotState) -> Option<Zeroizing<Vec<u8>>> {
     let lane = SENDQ_LANE_PROT;
     let limit = if state.isup.modes < 1 {
         ISUPPORT_MODES_DEFAULT
@@ -330,7 +389,12 @@ fn take_protection(state: &mut BotState) -> Option<Vec<u8>> {
         est += add;
         items.push(it);
     }
-    let mut out = format!("MODE {} ", items[0].chan).into_bytes();
+    // Sized once from the estimate (C mallocs est + 16): the packed line,
+    // keys included, never regrows and frees an unwiped copy.
+    let mut out = Zeroizing::new(Vec::with_capacity(est + 16));
+    out.extend_from_slice(b"MODE ");
+    out.extend_from_slice(items[0].chan.as_bytes());
+    out.push(b' ');
     let mut cur = 0u8;
     for it in &items {
         if it.sign != cur {
@@ -344,7 +408,7 @@ fn take_protection(state: &mut BotState) -> Option<Vec<u8>> {
         out.extend_from_slice(it.arg.as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    for _ in &items {
+    for _ in 0..items.len() {
         lane_pop(q, lane);
     }
     Some(out)
@@ -471,8 +535,8 @@ mod tests {
         assert_eq!(st.sendq.hold, 1);
         assert_eq!(st.sendq.total, 4);
         assert_eq!(
-            take_protection(&mut st).unwrap(),
-            b"MODE #c +in-k+k old new\r\n"
+            &take_protection(&mut st).unwrap()[..],
+            &b"MODE #c +in-k+k old new\r\n"[..]
         );
         assert_eq!(st.sendq.total, 0);
         release(&mut st);

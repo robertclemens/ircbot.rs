@@ -37,6 +37,9 @@ pub fn envelope_parse(pt: &str) -> Option<(i64, u64, &str)> {
     Some((ts, nonce, &pt[nd + 18..]))
 }
 
+/// Longest ~B2 line sent as a PRIVMSG: 512 minus ":nick!user@host PRIVMSG nick :"
+const B2_PRIVMSG_MAX: usize = 400;
+
 fn b2_aad(sender_uuid: &str, recipient_uuid: &str) -> Vec<u8> {
     let mut aad = Vec::with_capacity(B2_LABEL.len() + sender_uuid.len() + recipient_uuid.len() + 2);
     aad.extend_from_slice(B2_LABEL.as_bytes());
@@ -162,8 +165,12 @@ fn open_and_dispatch(
         return;
     };
     if eq_ic(verb, "NETPROBE") {
-        // the link proof: over IRC only (a hub relay proves nothing)
-        if let Some(n) = sender_nick {
+        // the link proof: the WHOIS of the prober's nick is the proof, so a
+        // hub relay may carry the ask (2.5.7: the nick rides along; over IRC
+        // the sender's own nick is used)
+        let pnick = t.next(" ");
+        let who = sender_nick.or(pnick.filter(|p| crate::state::is_rfc_nick(p)));
+        if let Some(n) = who {
             crate::pool::netproof_probe(state, n, arg1);
         }
     } else if eq_ic(verb, "NETPROBE-OK") {
@@ -203,7 +210,6 @@ fn open_and_dispatch(
     } else if eq_ic(verb, "INVITE") {
         let arg2 = t.next(" ");
         let (imask, iuser) = (t.next(" "), t.next(" "));
-        let snick = sender.nick().to_string();
         if let Some(arg2) = arg2
             && let Some(ci) = channel::find(state, arg1)
             && state.chans[ci].status == ChanStatus::In
@@ -212,10 +218,9 @@ fn open_and_dispatch(
             if let (Some(m), Some(u)) = (imask, iuser) {
                 // a person the sender validated: its mask, checked live
                 channel::invite_check_start(state, "", arg1, arg2, m, u);
-            } else if irc_eq(arg2, &snick) {
+            } else if irc_eq(arg2, sender.nick()) {
                 // the sender itself: its published mask, checked live
-                let m = sender.mask.clone();
-                channel::invite_check_start(state, "", arg1, arg2, &m, "");
+                channel::invite_check_start(state, "", arg1, arg2, &sender.mask, "");
             } else if let (Some(sn), Some(sm)) = (sender_nick, sender_mask)
                 && irc_eq(arg2, sn)
             {
@@ -407,6 +412,13 @@ fn b2_send(
         return;
     }
     if command.len() >= 256 {
+        logm!(
+            state,
+            L_INFO,
+            "[BOT-COMM] Command to {} too long (over {} bytes); not sent\n",
+            target_nick,
+            255
+        );
         return;
     }
     let mut rnd = [0u8; 8];
@@ -457,6 +469,20 @@ fn b2_send(
         sent_via_hub = hub_client::relay_bot_command(state, &tb.uuid, &line);
     }
     if !sent_via_hub {
+        // An ircd cuts the delivered line at 512 bytes, prefix included: a
+        // longer frame would arrive truncated and never open (review BC-1).
+        // Same ceiling as the sealed replies (~400 characters).
+        if line.len() > B2_PRIVMSG_MAX {
+            logm!(
+                state,
+                L_INFO,
+                "[BOT-COMM] Command to {} is too long for a PRIVMSG ({} > {}): not sent\n",
+                target_nick,
+                line.len(),
+                B2_PRIVMSG_MAX
+            );
+            return;
+        }
         logm!(
             state,
             L_DEBUG,

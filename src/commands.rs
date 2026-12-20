@@ -17,9 +17,9 @@ use zeroize::Zeroizing;
 use crate::botflood::{self, Bf};
 use crate::consts::*;
 use crate::crypto::{self, Key32};
-use crate::cstr::{Tok, atoi, display_width, eq_ic, now, pad_right, trunc, trunc_string};
+use crate::cstr::{Tok, atoi, display_width, eq_ic, irc_eq, now, pad_right, trunc, trunc_string};
 use crate::state::{
-    A2rCtx, ActivityQuery, ActqKind, BotState, ChanStatus, MaskRecord, S_CONNECTED, S_DIE,
+    A2rPark, ActivityQuery, ActqKind, BotState, ChanStatus, MaskRecord, S_CONNECTED, S_DIE,
     TrustedBot, UserRecord, has_control_bytes, is_rfc_nick, is_valid_bot_nick, lww_next_ts,
 };
 use crate::{
@@ -349,6 +349,10 @@ const LOGGABLE_CMDS: &[(&str, u32)] = &[
     ("+ban", 0),
     ("-ban", 0),
     ("bans", 0),
+    ("chattr", 0),
+    ("chanoper", 0),
+    ("unban", 0),
+    ("key", 0),
 ];
 const REDACT_MASK: &str = "********";
 
@@ -551,8 +555,9 @@ struct Opened {
     rk: Option<Key32>,
 }
 
-/// ~A2 / ~A2S: try the key of every record whose usermask matches the
-/// sender; the one whose tag verifies is the sender.  `only_uuid` (a DCC
+/// ~A2S: try the key of every record whose usermask matches the sender; the
+/// one whose tag verifies is the sender.  Every reply is sealed (CM-8: the
+/// plain-reply ~A2 frame is refused since 2.5.7).  `only_uuid` (a DCC
 /// chat's owner) limits that to one record.  None: logged, silent on wire.
 fn a2_open_command(
     state: &mut BotState,
@@ -561,13 +566,8 @@ fn a2_open_command(
     dest: &str,
     only_uuid: Option<&str>,
     b64: &str,
-    sealed_replies: bool,
 ) -> Option<Opened> {
-    let (tag, label) = if sealed_replies {
-        ("~A2S", A2S_LABEL)
-    } else {
-        ("~A2", A2_LABEL)
-    };
+    let (tag, label) = ("~A2S", A2S_LABEL);
     if b64.len() > A2_B64_MAX {
         logm!(
             state,
@@ -616,15 +616,9 @@ fn a2_open_command(
                 continue;
             };
             let (_, ux) = crypto::pub_halves(&upub);
-            if let Some(r) = crypto::open_rk(
-                &x,
-                &self_x,
-                Some(&ux),
-                label,
-                &aad,
-                &frame,
-                sealed_replies.then_some(A2R_LABEL),
-            ) {
+            if let Some(r) =
+                crypto::open_rk(&x, &self_x, Some(&ux), label, &aad, &frame, Some(A2R_LABEL))
+            {
                 opened = Some((ui, mi, r));
                 break;
             }
@@ -703,10 +697,9 @@ fn a2_open_command(
 /// Split, screen and dispatch one opened command line.
 fn run_user_command(state: &mut BotState, nick: &str, user_host: &str, who: usize, cmd_line: &str) {
     // The commands that take a free-form tail get the whole argument line,
-    // copied before the verb and the first three arguments are cut off.
+    // copied before the first three arguments are cut off. +admin and
+    // +oper read their fourth argument (flags or channels) from this tail.
     let argline: Option<Zeroizing<String>> = {
-        // and +admin / +oper, whose fourth word (flags / channels) is read
-        // from it
         const TAILED: [&str; 7] = [
             "chanmode", "chanset", "+ban", "-ban", "bans", "+admin", "+oper",
         ];
@@ -720,10 +713,19 @@ fn run_user_command(state: &mut BotState, nick: &str, user_host: &str, who: usiz
     let command = t.next(" ");
     let args = [t.next(" "), t.next(" "), t.next(" ")];
     let typ = state.user_records[who].typ;
-    let Some(command) = command.filter(|_| typ == 'a' || typ == 'o') else {
-        logm!(state, L_CMD, "[CMD_DEBUG] Auth failed for {}.\n", user_host);
+    let Some(command) = command else {
+        logm!(
+            state,
+            L_CMD,
+            "[CMD_DEBUG] Empty command from {}.\n",
+            user_host
+        );
         return;
     };
+    if typ != 'a' && typ != 'o' {
+        logm!(state, L_CMD, "[CMD_DEBUG] Auth failed for {}.\n", user_host);
+        return;
+    }
     let is_admin = typ == 'a';
     // flood cmd (section 9.1): per user record, PRIVMSG and DCC together
     if botflood::cmd(state, who, nick) != Bf::Ok {
@@ -797,19 +799,19 @@ fn a2_dispatch(
                 "[CMD] ~A2S from {}: no reply context; dropped\n",
                 user_host
             );
-            state.a2r = A2rCtx::default();
+            state.a2r.clear();
             return;
         };
-        state.a2r = A2rCtx {
-            active: true,
-            key: rk,
-            aad,
-            nick: nick.to_string(),
-            seq: 0,
-        };
+        state.a2r.key.set(&rk);
+        drop(rk);
+        state.a2r.aad = aad;
+        state.a2r.nick.clear();
+        state.a2r.nick.push_str(nick);
+        state.a2r.seq = 0;
+        state.a2r.active = true;
     }
     run_user_command(state, nick, user_host, who, cmd_line);
-    state.a2r = A2rCtx::default();
+    state.a2r.clear();
 }
 
 pub fn handle_private_message(
@@ -820,7 +822,7 @@ pub fn handle_private_message(
     dest: &str,
     message: &str,
 ) {
-    if !eq_ic(dest, &state.current_nick) {
+    if !irc_eq(dest, &state.current_nick) {
         return;
     }
     let user_host = trunc_string(&format!("{nick}!{user}@{host}"), 256);
@@ -830,7 +832,8 @@ pub fn handle_private_message(
     if bot_comms::handle_privmsg(state, nick, &user_host, message) {
         return;
     }
-    // Admin/oper: ~A2A auth, ~A2 / ~A2S commands.  Anything else is dropped.
+    // Admin/oper: ~A2A auth, ~A2S commands (CM-8: a plain-reply ~A2 frame is
+    // refused).  Anything else is dropped.
     // Section 9.1: a host the msg / ctcp flood ignores (or quiet mode) gets
     // nothing from here on -- no auth reply, no command.  Authorised hosts
     // never are.
@@ -845,18 +848,24 @@ pub fn handle_private_message(
         a2_handle_auth(state, nick, &user_host, dest, arg);
         return;
     }
-    let sealed = message.starts_with("~A2S ");
-    let opened = if sealed || message.starts_with("~A2 ") {
-        let b64 = &message[if sealed { 5 } else { 4 }..];
-        a2_open_command(state, nick, &user_host, dest, None, b64, sealed)
+    let opened = if let Some(b64) = message.strip_prefix("~A2S ") {
+        a2_open_command(state, nick, &user_host, dest, None, b64)
     } else {
+        if message.starts_with("~A2 ") {
+            logm!(
+                state,
+                L_CMD,
+                "[CMD] ~A2 from {} refused: commands must ask for sealed replies (~A2S) since 2.5.7\n",
+                user_host
+            );
+        }
         None
     };
     // Nothing past this point may run for an unauthenticated sender.
     match opened {
         Some(o) => a2_dispatch(state, nick, &user_host, dest, o.who, &o.cmd, o.rk),
         None => {
-            // plain text, a retired frame, or a ~A2 / ~A2S that did not
+            // plain text, a retired frame (~A2 too), or a ~A2S that did not
             // open: all count against the host's msg flood
             botflood::msg(state, &user_host);
             logm!(state, L_CMD, "[CMD_DEBUG] Auth failed for {}.\n", user_host);
@@ -877,21 +886,21 @@ pub fn handle_dcc_line(state: &mut BotState, i: usize, line: &str) -> bool {
             s.uuid.clone(),
         )
     };
-    let sealed = line.starts_with("~A2S ");
-    if !sealed && !line.starts_with("~A2 ") {
+    // CM-8: only ~A2S; a plain-reply ~A2 frame ends the chat like any other
+    // line that is not a sealed command
+    let Some(b64) = line.strip_prefix("~A2S ") else {
         logm!(
             state,
             L_CMD,
-            "[CMD] DCC line from {} ({}) is not a sealed command\n",
+            "[CMD] DCC line from {} ({}) is not a sealed command (~A2S)\n",
             name,
             uh
         );
         return false;
-    }
+    };
     // Same checks as PRIVMSG, with the chat's owner as the only key and the
     // chat's nicks as the context.  A record demoted since ends the chat.
-    let b64 = &line[if sealed { 5 } else { 4 }..];
-    let opened = a2_open_command(state, &nick, &uh, &botnick, Some(&uuid), b64, sealed);
+    let opened = a2_open_command(state, &nick, &uh, &botnick, Some(&uuid), b64);
     let Some(o) = opened.filter(|o| state.user_records[o.who].typ == 'a') else {
         return false;
     };
@@ -978,7 +987,7 @@ fn help_keypair(state: &mut BotState, nick: &str) {
 fn help_auth(state: &mut BotState, nick: &str) {
     const LINES: &[&str] = &[
         "Admins and opers sign in with their Curve25519 key; there are no passwords. Use a client script from ircbot/utils (irssi, hexchat, weechat, mIRC via bot-auth.exe, or the bot-auth CLI) pointed at your .private.b64.",
-        "On the first command to a bot the script sends a signed ~A2A request; the bot answers with a ~A2K notice carrying its public key (the script shows its fingerprint). Commands then travel sealed as ~A2 frames; as ~A2S, the bot's replies are sealed too (~A2R) and the script shows them decrypted, marked with a lock.",
+        "On the first command to a bot the script sends a signed ~A2A request; the bot answers with a ~A2K notice carrying its public key (the script shows its fingerprint). Commands then travel sealed as ~A2S frames and the bot's replies come back sealed too (~A2R); the script shows them decrypted, marked with a lock.",
         "Compare that fingerprint once with this bot's 'status' or the hub console's 'bot list'. After a bot 'rekey', run /botforget <bot> so the script fetches the new key.",
     ];
     for l in LINES {
@@ -994,7 +1003,7 @@ struct Args<'a> {
     a2: Option<&'a str>,
     a3: Option<&'a str>,
     /// The whole argument line, for the commands with a free-form tail
-    /// (chanmode, chanset, +ban, -ban, bans).
+    /// (chanmode, chanset, +ban, -ban, bans, +admin, +oper).
     line: Option<&'a str>,
 }
 
@@ -1091,6 +1100,15 @@ fn bot_cmd_flag(state: &BotState, who: usize, command: &str, arg1: Option<&str>)
         .rev()
         .find(|(n, _)| eq_ic(command, n))
         .map_or('\0', |(_, f)| *f);
+    if eq_ic(command, "chnick") {
+        // a rename of a user record follows the target's role like 'x'; a
+        // bot's own nick or a trusted bot stays +b
+        return match arg1.and_then(|a| user_by_name(state, Some(a))) {
+            None => f,
+            Some(i) if state.user_records[i].typ == 'a' => 'a',
+            Some(_) => 'o',
+        };
+    }
     if f != 'x' {
         return f;
     }
@@ -1152,30 +1170,11 @@ fn help_admin_list(state: &mut BotState, nick: &str, who: usize) {
         &["chanmode", "chanset", "+ban", "-ban", "bans"],
         &["setlog", "getlog", "update", "help"],
     ];
-    const HUB_ONLY: &[&str] = &[
-        "+admin",
-        "-admin",
-        "chattr",
-        "+oper",
-        "-oper",
-        "chanoper",
-        "+usermask",
-        "-usermask",
-        "+bot",
-        "-bot",
-        "join",
-        "part",
-        "chkey",
-        "chanmode",
-        "chanset",
-        "+ban",
-        "-ban",
-    ];
     let hub_only = state.is_opt_set(OPT_HUB_ONLY_MUTATIONS);
     for row in ROWS {
         let mut line = String::new();
         for &c in *row {
-            if hub_only && HUB_ONLY.contains(&c) {
+            if hub_only && HUB_ONLY_CMDS.contains(&c) {
                 continue;
             }
             let f = BOT_CMD_FLAGS
@@ -1225,6 +1224,38 @@ fn help_admin_list(state: &mut BotState, nick: &str, who: usize) {
 /// acts when it can; otherwise the hub's channel-request election is asked,
 /// and with no hub every trusted bot over ~B2.  key never needs anyone.  C
 /// `user_chan_command`.
+///
+/// CM-2: the nick op/invite must act on.  Typed on IRC it is the sender; in a
+/// DCC chat it is the owner's nick as tracked since the offer
+/// (dcc::note_nick), refused (None) when that is unknown (QUIT / a NICK not
+/// followed) or when a channel roster shows that nick under another
+/// user@host.  C `chat_target_nick`.
+fn chat_target_nick(state: &BotState, nick: &str) -> Option<String> {
+    let Some(di) = state.dcc_reply else {
+        return Some(nick.to_string());
+    };
+    let s = &state.dcc[di];
+    if !s.cur_known {
+        return None;
+    }
+    let want = s
+        .user_host
+        .split_once('!')
+        .map_or(&*s.user_host, |(_, h)| h);
+    for c in &state.chans {
+        for r in &c.roster {
+            if !irc_eq(&r.nick, &s.cur_nick) {
+                continue;
+            }
+            let have = r.hostmask.split_once('!').map_or(&*r.hostmask, |(_, h)| h);
+            if !irc_eq(have, want) {
+                return None;
+            }
+        }
+    }
+    Some(s.cur_nick.clone())
+}
+
 fn user_chan_command(
     state: &mut BotState,
     nick: &str,
@@ -1247,7 +1278,7 @@ fn user_chan_command(
         },
         arg1
     );
-    if chan.len() >= MAX_CHAN || !access::chan_name_ok(&chan) || chan == "*" {
+    if !access::chan_name_ok(&chan) {
         ircf!(
             state,
             "PRIVMSG {} :Error: '{}' is not a channel.\r\n",
@@ -1300,14 +1331,38 @@ fn user_chan_command(
         }
         return;
     }
+    let mut tn = nick.to_string(); // who op / invite act on
+    if kind == "op" || kind == "invite" {
+        match chat_target_nick(state, nick) {
+            Some(t) => tn = t,
+            None => {
+                ircf!(
+                    state,
+                    "PRIVMSG {} :Error: I cannot tell which IRC nick is yours any more (it changed or quit since this chat opened); send '{} {}' by PRIVMSG instead.\r\n",
+                    nick,
+                    kind,
+                    chan
+                );
+                logm!(
+                    state,
+                    L_CMD,
+                    "[CMD] {} refused '{} {}' from DCC: owner nick unknown\n",
+                    name,
+                    kind,
+                    chan
+                );
+                return;
+            }
+        }
+    }
     let can = state.chans[ci].status == ChanStatus::In && state.chans[ci].i_am_opped;
     if can {
         match kind {
             "op" => {
-                ircf!(state, "MODE {} +o {}\r\n", chan, nick);
+                ircf!(state, "MODE {} +o {}\r\n", chan, tn);
             }
             "invite" => {
-                ircf!(state, "INVITE {} {}\r\n", nick, chan);
+                ircf!(state, "INVITE {} {}\r\n", tn, chan);
                 ircf!(state, "PRIVMSG {} :Inviting you to {}\r\n", nick, chan);
             }
             _ => {
@@ -1331,7 +1386,7 @@ fn user_chan_command(
         return;
     }
     // Escalate: the hub (one elected bot does it), else the trusted bots
-    if hub_client::send_user_chan_request(state, kind, &chan, &uuid, nick, user_host) {
+    if hub_client::send_user_chan_request(state, kind, &chan, &uuid, &tn, user_host) {
         ircf!(
             state,
             "PRIVMSG {} :I am not opped in {}; asked the network.\r\n",
@@ -1340,7 +1395,7 @@ fn user_chan_command(
         );
         return;
     }
-    bot_comms::user_chan_fallback(state, kind, &chan, nick, user_host, &uuid);
+    bot_comms::user_chan_fallback(state, kind, &chan, &tn, user_host, &uuid);
     ircf!(
         state,
         "PRIVMSG {} :I am not opped in {}; asked the other bots.\r\n",
@@ -1359,7 +1414,7 @@ fn help_user_chan(state: &mut BotState, nick: &str, cmd: &str) {
     } else if eq_ic(cmd, "unban") {
         "Syntax: unban <#channel> - Lift the bans on a channel that match you (asks the network if this bot is not opped there)."
     } else {
-        "Syntax: key <#channel> - The channel's key, sent to you (sealed when you sign in with ~A2S)."
+        "Syntax: key <#channel> - The channel's key, sent to you (sealed, as every reply)."
     };
     say(state, nick, l);
     say(
@@ -1369,8 +1424,8 @@ fn help_user_chan(state: &mut BotState, nick: &str, cmd: &str) {
     );
 }
 
-fn chan_arg(arg: &str, amp_ok: bool) -> String {
-    if arg.starts_with('#') || (amp_ok && arg.starts_with('&')) {
+fn chan_arg(arg: &str) -> String {
+    if arg.starts_with('#') {
         trunc_string(arg, MAX_CHAN)
     } else {
         trunc_string(&format!("#{arg}"), MAX_CHAN)
@@ -1438,7 +1493,7 @@ fn admin_command(
                 say(state, nick, "Syntax: part <#channel>");
                 return;
             };
-            let name = chan_arg(arg1, false);
+            let name = chan_arg(arg1);
             if let Some(ci) = channel::find(state, &name) {
                 // Soft delete: tombstone rather than remove.
                 let c = &mut state.chans[ci];
@@ -1457,6 +1512,13 @@ fn admin_command(
                 );
                 ircf!(state, "PART {}\r\n", name);
                 config::write_with_state_pass(state);
+            } else {
+                ircf!(
+                    state,
+                    "PRIVMSG {} :Error: Channel {} is not in my list.\r\n",
+                    nick,
+                    name
+                );
             }
         }
         "op" | "invite" | "unban" | "key" => {
@@ -1670,7 +1732,14 @@ In-place 'update' is only available on standalone (hub-less) bots.",
             );
         }
         "help" => admin_help(state, nick, who, a.a1),
-        _ => {}
+        _ => {
+            ircf!(
+                state,
+                "PRIVMSG {} :Unknown command '{}' (try help)\r\n",
+                nick,
+                command
+            );
+        }
     }
 }
 
@@ -1773,13 +1842,26 @@ fn cmd_join(state: &mut BotState, nick: &str, a: Args<'_>) {
         say(state, nick, "Syntax: join <#channel>");
         return;
     };
-    let name = chan_arg(arg1, false);
-    if !crate::chancfg::valid_chan_name(&name) {
+    // a cut name must not pass as a different, shorter channel (CM-5)
+    let name = if arg1.starts_with('#') {
+        arg1.to_string()
+    } else {
+        format!("#{arg1}")
+    };
+    if name.len() >= MAX_CHAN || !crate::chancfg::valid_chan_name(&name) {
         ircf!(
             state,
             "PRIVMSG {} :Error: {} is not a channel name.\r\n",
             nick,
-            name
+            trunc_string(arg1, 65)
+        );
+        return;
+    }
+    if a.a2.is_some_and(|k| !crate::chancmd::key_ok(k)) {
+        ircf!(
+            state,
+            "PRIVMSG {} :Error: that is not a usable channel key.\r\n",
+            nick
         );
         return;
     }
@@ -1795,28 +1877,25 @@ fn cmd_join(state: &mut BotState, nick: &str, a: Args<'_>) {
     }
     // Past any stamp this channel had (a part in this same second).
     let prev_ts = found.map_or(0, |ci| state.chans[ci].timestamp);
-    let ci = found.or_else(|| channel::add(state, &name));
-    if ci.is_none() {
+    let Some(ci) = found.or_else(|| channel::add(state, &name)) else {
         say(state, nick, "Error: no room for another channel.");
         return;
+    };
+    let c = &mut state.chans[ci];
+    if let Some(k) = a.a2 {
+        c.ckey = trunc_string(k, MAX_KEY);
     }
-    if let Some(ci) = ci {
-        let c = &mut state.chans[ci];
-        if let Some(k) = a.a2 {
-            c.ckey = trunc_string(k, MAX_KEY);
-        }
-        c.is_managed = true;
-        c.timestamp = lww_next_ts(prev_ts.max(c.l_ts));
-        channel::key_refresh(c);
-        let ts = c.timestamp;
-        logm!(
-            state,
-            L_DEBUG,
-            "[JOIN] Channel {}: re-enabled ts={}\n",
-            name,
-            ts
-        );
-    }
+    c.is_managed = true;
+    c.timestamp = lww_next_ts(prev_ts.max(c.l_ts));
+    channel::key_refresh(c);
+    let ts = c.timestamp;
+    logm!(
+        state,
+        L_DEBUG,
+        "[JOIN] Channel {}: re-enabled ts={}\n",
+        name,
+        ts
+    );
     config::write_with_state_pass(state); // pushes to the hub as well
     ircf!(
         state,
@@ -1844,7 +1923,11 @@ fn cmd_add_bot(state: &mut BotState, nick: &str, a: Args<'_>) {
         );
         return;
     };
-    if mask.len() >= MAX_MASK_LEN || !mask.contains('!') || !mask.contains('@') {
+    // the escaped mask must fit as the loader reads it (review RCG-1)
+    if crate::field_codec::escape(mask).len() >= MAX_MASK_LEN
+        || !mask.contains('!')
+        || !mask.contains('@')
+    {
         ircf!(
             state,
             "PRIVMSG {} :Error: mask must be nick!user@host (max {} chars).\r\n",
@@ -1853,7 +1936,7 @@ fn cmd_add_bot(state: &mut BotState, nick: &str, a: Args<'_>) {
         );
         return;
     }
-    if !crate::cstr::has_uuid_dashes(uuid) {
+    if !crate::cstr::is_uuid(uuid) {
         ircf!(
             state,
             "PRIVMSG {} :Error: '{}' is not a bot UUID.\r\n",
@@ -1877,7 +1960,7 @@ fn cmd_add_bot(state: &mut BotState, nick: &str, a: Args<'_>) {
     if state
         .trusted_bots
         .iter()
-        .any(|t| eq_ic(&t.mask, mask) || t.uuid == uuid)
+        .any(|t| eq_ic(&t.mask, mask) || eq_ic(&t.uuid, uuid))
     {
         ircf!(
             state,
@@ -2131,13 +2214,25 @@ fn cmd_status(state: &mut BotState, nick: &str) {
                 trunc_string(&e, 200)
             })
             .collect();
-        let line = join_bounded(&entries, 600);
-        ircf!(
-            state,
-            "PRIVMSG {} :| {}\r\n",
-            nick,
-            String::from_utf8_lossy(&line)
-        );
+        // Wrapped at 68 columns; the separator and the entry are one unit, so a
+        // line never ends in ", " and never runs past the IRC line limit (CM-10).
+        const SRV_LINE: usize = 260;
+        let mut line = String::new();
+        for e in &entries {
+            if !line.is_empty() && line.len() + 2 + e.len() > 68 {
+                ircf!(state, "PRIVMSG {} :| {},\r\n", nick, line);
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push_str(", ");
+            }
+            if line.len() + e.len() < SRV_LINE - 1 {
+                line.push_str(e);
+            }
+        }
+        if !line.is_empty() {
+            ircf!(state, "PRIVMSG {} :| {}\r\n", nick, line);
+        }
     }
 
     say(
@@ -2242,10 +2337,9 @@ fn cmd_status(state: &mut BotState, nick: &str) {
         }
         let mut hubs_line = String::new();
         for h in &state.hubs {
-            if !hubs_line.is_empty() {
-                hubs_line.push_str(", ");
-            }
-            if hubs_line.len() + h.addr.len() < 299 {
+            let sep = if hubs_line.is_empty() { "" } else { ", " };
+            if hubs_line.len() + sep.len() + h.addr.len() < 299 {
+                hubs_line.push_str(sep);
                 hubs_line.push_str(&h.addr);
             }
         }
@@ -2297,7 +2391,7 @@ fn cmd_chnick(state: &mut BotState, nick: &str, a: Args<'_>) {
         );
         return;
     }
-    if eq_ic(&state.target_nick, new) {
+    if irc_eq(&state.target_nick, new) {
         ircf!(
             state,
             "PRIVMSG {} :Error: Name '{}' already in use by this bot.\r\n",
@@ -2306,7 +2400,7 @@ fn cmd_chnick(state: &mut BotState, nick: &str, a: Args<'_>) {
         );
         return;
     }
-    if state.trusted_bots.iter().any(|t| eq_ic(t.nick(), new)) {
+    if state.trusted_bots.iter().any(|t| irc_eq(t.nick(), new)) {
         ircf!(
             state,
             "PRIVMSG {} :Error: Name '{}' already in use by a bot.\r\n",
@@ -2325,7 +2419,7 @@ fn cmd_chnick(state: &mut BotState, nick: &str, a: Args<'_>) {
         );
     };
     // This bot's own target nick.
-    if eq_ic(&state.target_nick, old) {
+    if irc_eq(&state.target_nick, old) {
         if !is_rfc_nick(new) {
             rfc_err(state);
             return;
@@ -2349,6 +2443,14 @@ fn cmd_chnick(state: &mut BotState, nick: &str, a: Args<'_>) {
         .iter()
         .position(|u| u.is_active && eq_ic(&u.name, old))
     {
+        if state.is_opt_set(OPT_HUB_ONLY_MUTATIONS) {
+            ircf!(
+                state,
+                "PRIVMSG {} :Error: renaming a user is disabled - network is in hub-only-mutation mode (opt 'h'). Use the hub console.\r\n",
+                nick
+            );
+            return;
+        }
         let u = &mut state.user_records[ui];
         u.name = new.to_string();
         u.timestamp = lww_next_ts(u.timestamp);
@@ -2364,7 +2466,11 @@ fn cmd_chnick(state: &mut BotState, nick: &str, a: Args<'_>) {
         return;
     }
     // A trusted bot.
-    if let Some(ti) = state.trusted_bots.iter().position(|t| eq_ic(t.nick(), old)) {
+    if let Some(ti) = state
+        .trusted_bots
+        .iter()
+        .position(|t| irc_eq(t.nick(), old))
+    {
         if !is_rfc_nick(new) {
             rfc_err(state);
             return;
@@ -2374,7 +2480,7 @@ fn cmd_chnick(state: &mut BotState, nick: &str, a: Args<'_>) {
             Some(b) => format!("{}{}", new, &mask[b..]),
             None => new.to_string(),
         };
-        if newmask.len() >= MAX_MASK_LEN {
+        if crate::field_codec::escape(&newmask).len() >= MAX_MASK_LEN {
             say(state, nick, "Error: resulting mask too long.");
             return;
         }
@@ -2510,10 +2616,17 @@ fn activity_park(state: &mut BotState, nick: &str, kind: ActqKind, arg: &str) ->
     if !hub_client::send_activity_query(state, &format!("{id}|{what}")) {
         return false;
     }
-    // A ~A2S command's reply key; wiped when the command is answered.
-    let a2r = A2rCtx {
+    // A ~A2S command's reply key, copied into a free locked slot (fewer than
+    // MAX_ACTIVITY_QUERIES are parked); wiped when the command is answered.
+    let Some(key_slot) = (0..MAX_ACTIVITY_QUERIES)
+        .find(|&s| !state.activity_queries.iter().any(|q| q.a2r.key_slot == s))
+    else {
+        return false;
+    };
+    state.a2r_park_keys[key_slot].set(&state.a2r.key);
+    let a2r = A2rPark {
         active: state.a2r.active,
-        key: state.a2r.key.clone(),
+        key_slot,
         aad: state.a2r.aad.clone(),
         nick: state.a2r.nick.clone(),
         seq: state.a2r.seq,
@@ -2539,20 +2652,33 @@ fn activity_run(state: &mut BotState, nick: &str, kind: ActqKind, arg: &str) {
 }
 
 /// Answer a parked command in the context it arrived in, then drop it (its
-/// reply key is zeroized on drop).  A command from a DCC chat that has
-/// closed since is dropped unanswered.
+/// reply key slot is wiped).  A command from a DCC chat that has closed
+/// since is dropped unanswered.
 fn activity_finish(state: &mut BotState, q: ActivityQuery) {
     let dcc_gone = q.dcc.is_some_and(|(i, tok)| {
         state.dcc[i].phase != dcc::DccPhase::Open || state.dcc[i].dcc_token != tok
     });
     if dcc_gone {
+        state.a2r_park_keys[q.a2r.key_slot].wipe();
         return;
     }
-    let saved_a2r = std::mem::replace(&mut state.a2r, q.a2r);
+    // The parked key and the live one trade locked buffers (no copy), and
+    // trade back after; the slot is wiped either way.
+    let slot = q.a2r.key_slot;
+    std::mem::swap(&mut state.a2r.key, &mut state.a2r_park_keys[slot]);
+    let saved_active = std::mem::replace(&mut state.a2r.active, q.a2r.active);
+    let saved_aad = std::mem::replace(&mut state.a2r.aad, q.a2r.aad);
+    let saved_nick = std::mem::replace(&mut state.a2r.nick, q.a2r.nick);
+    let saved_seq = std::mem::replace(&mut state.a2r.seq, q.a2r.seq);
     let saved_dcc = std::mem::replace(&mut state.dcc_reply, q.dcc.map(|(i, _)| i));
     activity_render(state, &q.nick, q.kind, &q.arg);
-    state.a2r = saved_a2r;
+    std::mem::swap(&mut state.a2r.key, &mut state.a2r_park_keys[slot]);
+    state.a2r.active = saved_active;
+    state.a2r.aad = saved_aad;
+    state.a2r.nick = saved_nick;
+    state.a2r.seq = saved_seq;
     state.dcc_reply = saved_dcc;
+    state.a2r_park_keys[slot].wipe();
 }
 
 /// Max-merge one hub-reported time into a local one (in memory only: the
@@ -2751,7 +2877,7 @@ fn cmd_match(state: &mut BotState, nick: &str, arg1: &str) {
         && let Some(tb) = state
             .trusted_bots
             .iter()
-            .find(|t| eq_ic(t.nick(), arg1))
+            .find(|t| irc_eq(t.nick(), arg1))
             .cloned()
     {
         ircf!(
@@ -2847,7 +2973,7 @@ fn cmd_add_user(state: &mut BotState, nick: &str, add_admin: bool, a: Args<'_>) 
     } else {
         let mut bad = false;
         for t in acc.split(',').filter(|t| !t.is_empty()) {
-            if chans.iter().any(|c| eq_ic(c, t)) {
+            if chans.iter().any(|c| irc_eq(c, t)) {
                 continue;
             }
             if !access::chan_name_ok(t) || chans.len() >= 16 {
@@ -2870,7 +2996,35 @@ fn cmd_add_user(state: &mut BotState, nick: &str, add_admin: bool, a: Args<'_>) 
         say(state, nick, "Error: name too long (max 63).");
         return;
     }
-    if !mask.contains('!') || !mask.contains('@') || mask.len() >= MAX_MASK_LEN {
+    // Same uniqueness as chnick, plus a plain charset: no wildcard, mask or
+    // separator characters (CM-11).
+    if name
+        .bytes()
+        .any(|c| c <= b' ' || c >= 0x7f || b"*?!@|:%,".contains(&c))
+    {
+        say(
+            state,
+            nick,
+            "Error: name may not contain spaces or any of * ? ! @ | : % ,",
+        );
+        return;
+    }
+    let name_clash = irc_eq(&state.target_nick, name)
+        || state.trusted_bots.iter().any(|tb| irc_eq(tb.nick(), name));
+    if name_clash {
+        ircf!(
+            state,
+            "PRIVMSG {} :Error: name '{}' is a bot's nick.\r\n",
+            nick,
+            name
+        );
+        return;
+    }
+    // escaped length, as the loader reads it (RCG-4)
+    if !mask.contains('!')
+        || !mask.contains('@')
+        || crate::field_codec::escape(mask).len() >= MAX_MASK_LEN
+    {
         ircf!(
             state,
             "PRIVMSG {} :Error: mask must be nick!user@host (max {} chars)\r\n",
@@ -3175,8 +3329,17 @@ fn cmd_add_usermask(state: &mut BotState, nick: &str, a: Args<'_>) {
         say(state, nick, "Syntax: +usermask <name> <nick!user@host>");
         return;
     };
-    if !mask.contains('!') || !mask.contains('@') {
-        say(state, nick, "Error: mask must contain ! and @");
+    // escaped length, as the loader reads it (RCG-4)
+    if !mask.contains('!')
+        || !mask.contains('@')
+        || crate::field_codec::escape(mask).len() >= MAX_MASK_LEN
+    {
+        ircf!(
+            state,
+            "PRIVMSG {} :Error: mask must contain ! and @ (max {} chars)\r\n",
+            nick,
+            MAX_MASK_LEN - 1
+        );
         return;
     }
     let Some(ui) = state
@@ -3216,7 +3379,7 @@ fn cmd_add_usermask(state: &mut BotState, nick: &str, a: Args<'_>) {
         }
         state.mask_records.push(MaskRecord {
             uuid,
-            mask: trunc_string(mask, MAX_MASK_LEN),
+            mask: mask.to_string(),
             is_active: true,
             last_used: 0,
             timestamp: now(),
@@ -3367,7 +3530,7 @@ fn cmd_bots(state: &mut BotState, nick: &str, a: Args<'_>) {
                 },
                 ts
             );
-            if offline.len() + w.len() >= 419 {
+            if offline.len() + w.len() >= 420 {
                 omitted += 1;
                 continue;
             }
@@ -3543,18 +3706,24 @@ fn cmd_add_hub(state: &mut BotState, nick: &str, a: Args<'_>) {
         say(state, nick, "Syntax: +hub <host:port> <pubkey-b64>");
         return;
     };
-    match addr.rfind(':') {
-        Some(c) if c > 0 && atoi(&addr[c + 1..]) > 0 => {}
-        _ => {
-            say(
-                state,
-                nick,
-                "Error: address must be HOST:PORT (e.g. hub.example.com:7000).",
-            );
-            return;
-        }
+    // HOST:PORT, the port whole-string digits 1..65535, the address fits (CM-9)
+    let port_ok = addr.rfind(':').is_some_and(|c| {
+        let p = &addr[c + 1..];
+        c > 0
+            && p.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u64>().is_ok_and(|v| (1..=65535).contains(&v))
+            && addr.len() < 256
+    });
+    if !port_ok {
+        say(
+            state,
+            nick,
+            "Error: address must be HOST:PORT (e.g. hub.example.com:7000).",
+        );
+        return;
     }
-    if state.hubs.iter().any(|h| h.addr == addr) {
+    if state.hubs.iter().any(|h| eq_ic(&h.addr, addr)) {
         ircf!(
             state,
             "PRIVMSG {} :Error: Hub '{}' already exists. Remove it with -hub first to change its key.\r\n",
@@ -3581,10 +3750,11 @@ fn cmd_add_hub(state: &mut BotState, nick: &str, a: Args<'_>) {
     let mut ed_pub = [0u8; 32];
     ed_pub.copy_from_slice(&dec[..32]);
     state.hubs.push(crate::state::HubEntry {
-        addr: trunc_string(addr, 256),
+        addr: addr.to_string(),
         ed_pub,
         ed_pub_set: true,
         pub64: <[u8; HUB_KEY_RAW_LEN]>::try_from(&dec[..]).ok(),
+        ..Default::default()
     });
     // The first hub: hub-managed from now on, so the dial list is the pool
     // (none yet: it stays on its current server, plan D13).
@@ -3610,7 +3780,7 @@ fn cmd_del_hub(state: &mut BotState, nick: &str, a: Args<'_>) {
         say(state, nick, "Syntax: -hub <host:port>");
         return;
     };
-    let Some(i) = state.hubs.iter().position(|h| h.addr == addr) else {
+    let Some(i) = state.hubs.iter().position(|h| eq_ic(&h.addr, addr)) else {
         ircf!(
             state,
             "PRIVMSG {} :Error: Hub '{}' not found.\r\n",
@@ -3619,7 +3789,13 @@ fn cmd_del_hub(state: &mut BotState, nick: &str, a: Args<'_>) {
         );
         return;
     };
-    let is_current = state.hub_connected && state.current_hub == addr;
+    let mut is_current = state.hub_connected && state.current_hub == addr;
+    // A dial in flight to this entry carries a copy of its pinned key: tear
+    // it down too (review 2026-12-13 CM-7).
+    if !is_current && state.hub_dial_idx == Some(i) && (state.hub_connecting || state.hub.is_some())
+    {
+        is_current = true;
+    }
     if is_current {
         ircf!(
             state,
@@ -3634,6 +3810,20 @@ fn cmd_del_hub(state: &mut BotState, nick: &str, a: Args<'_>) {
     if let Some(p) = gone.pub64.as_mut() {
         zeroize::Zeroize::zeroize(p);
     }
+    // the per-index state moves with the array (CM-7)
+    for j in i..MAX_HUBS - 1 {
+        state.hub_net_refused[j] = state.hub_net_refused[j + 1];
+    }
+    state.hub_net_refused[MAX_HUBS - 1] = 0;
+    {
+        let low: u32 = if i > 0 { (1u32 << i) - 1 } else { 0 };
+        state.hub_tried = (state.hub_tried & low) | ((state.hub_tried >> 1) & !low);
+    }
+    state.hub_dial_idx = match state.hub_dial_idx {
+        Some(d) if d == i => None,
+        Some(d) if d > i => Some(d - 1),
+        d => d,
+    };
     // The last hub gone: the bot is standalone and keeps the servers it knew
     // -- the usable pool becomes its s| list (plan §5.1, Q4).
     if state.hubs.is_empty() {
@@ -3660,9 +3850,16 @@ fn cmd_del_hub(state: &mut BotState, nick: &str, a: Args<'_>) {
     }
 }
 
-/// Rotate this bot's identity keypair.  The new PUBLIC key is pushed under
-/// the current (old-key) session first; only if that succeeds is the new
-/// private key committed, then the bot reconnects so the hub re-verifies it.
+/// Rotate this bot's identity keypair without changing its UUID. The current
+/// authenticated session authorizes pushing the new public key to the hub.
+///
+/// On a 2.5.7 link the new key is saved as pending (kn|). The bot uses it
+/// after the hub confirms storage with CMD_REKEY_ACK. A disconnect before
+/// confirmation is resolved at the next login.
+///
+/// On a 2.5.6 link the bot commits the new private key after sending the
+/// public key. If the link drops before the hub stores it, an operator
+/// can repair the hub's record from the hub console.
 fn cmd_rekey(state: &mut BotState, nick: &str) {
     if state.hubs.is_empty() {
         say(state, nick, "Error: no hub configured; nothing to rekey.");
@@ -3676,11 +3873,50 @@ fn cmd_rekey(state: &mut BotState, nick: &str) {
         );
         return;
     }
+    // 2.5.7 hub link (review 2026-12-13 CM-4): the new key is saved as
+    // pending (kn|) and used only once the hub's CMD_REKEY_ACK says it stores
+    // it (hub_client::rekey_*).  A 2.5.6 hub (no ack; this path goes in
+    // 2.5.8) takes the old order below: push, then commit.
+    if hub_client::link_takes_rekey_ack(state) {
+        match hub_client::rekey_start(state, nick) {
+            Some(hub_client::RekeyStart::Sent) => {
+                let pp = crypto::combined_pub_from_priv(state.hub_key_pending_raw.get());
+                let (fp, me) = (crypto::key_fingerprint(&pp), state.current_nick.clone());
+                ircf!(
+                    state,
+                    "PRIVMSG {} :New key {} sent to the hub; it is used once the hub confirms it (you are told here). Clients then re-auth (/botforget {}).\r\n",
+                    nick,
+                    fp,
+                    me
+                );
+            }
+            other => {
+                let why = match other {
+                    Some(hub_client::RekeyStart::Busy) => {
+                        "a rekey is already waiting for the hub's confirmation"
+                    }
+                    Some(hub_client::RekeyStart::NoSave) => {
+                        "the new key could not be saved to the config file"
+                    }
+                    Some(hub_client::RekeyStart::NoPush) => {
+                        "failed to push the new pubkey to the hub"
+                    }
+                    _ => "keypair generation failed",
+                };
+                ircf!(
+                    state,
+                    "PRIVMSG {} :Error: {}; key left UNCHANGED.\r\n",
+                    nick,
+                    why
+                );
+            }
+        }
+        return;
+    }
     let Some((new_priv, new_pub)) = crypto::generate_combined_keypair() else {
         say(state, nick, "Error: keypair generation failed.");
         return;
     };
-    let new_priv_b64 = Zeroizing::new(crypto::b64_encode(new_priv.as_ref()));
     let new_pub_b64 = crypto::b64_encode(&new_pub);
     if !hub_client::push_delta(state, "pub", &new_pub_b64, now()) {
         say(
@@ -3691,10 +3927,21 @@ fn cmd_rekey(state: &mut BotState, nick: &str) {
         return;
     }
     state.hub_key_raw.set(&new_priv);
-    *state.hub_key = new_priv_b64.to_string();
-    drop(new_priv_b64);
+    // Written in place over the old key's text (C secure_wipe + usnprintf).
+    crate::state::key_b64_set(&mut state.hub_key, &new_priv);
     hub_client::self_pub_refresh(state);
-    config::write_with_state_pass(state);
+    if !config::write_with_state_pass(state) {
+        ircf!(
+            state,
+            "PRIVMSG {} :WARNING: the new key could NOT be saved to the config file; a restart would come back on the OLD key while the hub holds the new one. Fix the disk problem; an operator can repair the key from the hub console.\r\n",
+            nick
+        );
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Rekey: config write FAILED; this key is not on disk\n"
+        );
+    }
     let (fp, me) = (
         crypto::key_fingerprint(&new_pub),
         state.current_nick.clone(),
@@ -3751,7 +3998,7 @@ fn admin_help(state: &mut BotState, nick: &str, who: usize, topic: Option<&str>)
         "jump" => {
             "Syntax: jump [server] - Jump to the next IRC server, or to a specific server by hostname (port-independent match). Servers that banned or throttled the bot are skipped; naming one clears its hold and retries it now."
         }
-        "op" | "unban" | "key" => {
+        "op" | "invite" | "unban" | "key" => {
             help_user_chan(state, nick, &lower);
             return;
         }
@@ -3856,10 +4103,6 @@ fn admin_help(state: &mut BotState, nick: &str, who: usize, topic: Option<&str>)
         "-ban" => "Syntax: -ban <#channel|*> <nick!user@host> - Remove a network ban.",
         "bans" => {
             "Syntax: bans [#channel|*] - List the network bans (all, or one channel's plus the '*' ones)."
-        }
-        "invite" => {
-            help_user_chan(state, nick, "invite");
-            return;
         }
         "auth" => {
             help_auth(state, nick);
@@ -4009,19 +4252,39 @@ fn oper_command(
             }
         }
     }
+    // Other oper commands (including admin-only verbs) get no reply, so
+    // opers cannot use them to discover admin commands (CM-12, test_20).
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// RCG-1: `+bot` checks the escaped mask length, as the loader does.
+    #[test]
+    fn plus_bot_refuses_escaped_too_long_mask() {
+        let mut st = BotState::for_test();
+        // 160 raw bytes (< 256) but 264 once "%25" is escaped
+        let mask = format!("n!u@{}", "%25".repeat(52));
+        assert!(mask.len() < MAX_MASK_LEN);
+        let a = Args {
+            a1: Some(&mask),
+            a2: Some("11111111-2222-3333-4444-555555555555"),
+            a3: Some("x"),
+            line: None,
+        };
+        cmd_add_bot(&mut st, "adm", a);
+        assert!(st.trusted_bots.is_empty());
+        assert!(crate::config::serialize(&st).is_some());
+    }
+
     #[test]
     fn context_bytes() {
-        let c = a2_context(160, A2_LABEL, "Bot", "Admin", None).unwrap();
-        assert_eq!(c, b"ircbot-A2-v1\0bot\0admin".to_vec());
+        let c = a2_context(160, A2S_LABEL, "Bot", "Admin", None).unwrap();
+        assert_eq!(c, b"ircbot-A2S-v1\0bot\0admin".to_vec());
         let c = a2_context(256, A2A_LABEL, "b", "u", Some("1:00")).unwrap();
         assert_eq!(c, b"ircbot-A2A-v1\0b\0u\x001:00".to_vec());
-        assert!(a2_context(160, A2_LABEL, "", "x", None).is_none());
+        assert!(a2_context(160, A2S_LABEL, "", "x", None).is_none());
     }
 
     #[test]

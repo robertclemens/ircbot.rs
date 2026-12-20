@@ -9,7 +9,7 @@ signs a "~A2A <sig> <ts>:<nonce>" request with your Ed25519 key; the bot
 replies with a NOTICE "~A2K <b64>" carrying its own public key, sealed
 (X25519 ECDH + HKDF-SHA256 + AES-256-GCM) to your X25519 key and bound to
 that request's ts:nonce.  Once that lockbox is opened and cached, every admin
-command travels as a fresh "~A2 <b64>" PRIVMSG: a per-command X25519
+command travels as a fresh "~A2S <b64>" PRIVMSG: a per-command X25519
 ephemeral key is mixed with your static key so the bot can both decrypt and
 authenticate the sender.  ~A2K notices are protocol traffic and are always
 hidden from the chat window.
@@ -53,13 +53,12 @@ then the script asks again:
 Three wrong passphrases in a row lock the prompt for 30 s.  Changing keyfile
 or passwd_expire locks the key.
 
-Sealed replies (on by default): commands go out as "~A2S <b64>", which asks
-the bot to seal its answers too ("~A2R <b64>", only this command's sender can
-open them).  They are shown in place, decrypted, behind a lock marker:
+Sealed replies, always: commands go out as "~A2S <b64>", which has the bot
+seal its answers too ("~A2R <b64>", only this command's sender can open
+them).  Bots refuse the plain-reply ~A2 frame since 2.5.7.  Replies are
+shown in place, decrypted, behind a lock marker:
     /set plugins.var.python.ircbot_weechat_auth.sealed_marker <text|off>
          (default U+1F512)
-    /set plugins.var.python.ircbot_weechat_auth.sealed_replies off
-         (plain ~A2 / plaintext replies, for bots older than ~A2S)
 A marked line provably came from the bot; an unmarked "reply" did not go
 through this protection.
 
@@ -119,9 +118,9 @@ if not CRYPTO_OK and not (isinstance(CRYPTO_ERR, ModuleNotFoundError)
 
 SCRIPT_NAME = "ircbot_weechat_auth"
 SCRIPT_AUTHOR = "rclemens"
-SCRIPT_VERSION = "6.2.0"
+SCRIPT_VERSION = "6.3.0"
 SCRIPT_LICENSE = "Public Domain"
-SCRIPT_DESC = "Sends ~A2 admin commands to ircbot (Curve25519 + AES-256-GCM, passwordless)"
+SCRIPT_DESC = "Sends sealed ~A2S admin commands to ircbot (Curve25519 + AES-256-GCM, passwordless)"
 
 AUTH_TIMEOUT = 60     # seconds a pending ~A2A stays valid
 MAX_QUEUE = 5         # queued commands per bot while authenticating
@@ -328,13 +327,14 @@ def open_lockbox(key, botnick, mynick, tsn, b64):
     return pt
 
 
-def _seal_command(key, bot_pub64, botnick, mynick, command, sealed):
-    """(line, reply_key): a ~A2S frame and its reply key when `sealed`, else a
-    ~A2 frame and None.  Raises ValueError if the command must be refused
-    (control byte, or the finished line would exceed the 400-char budget)."""
+def _seal_command(key, bot_pub64, botnick, mynick, command):
+    """(line, reply_key): a ~A2S frame and its reply key (bots refuse the
+    plain-reply ~A2 frame since 2.5.7).  Raises ValueError if the command must
+    be refused (control byte, or the finished line would exceed the 400-char
+    budget)."""
     if any(b < 0x20 or b == 0x7F for b in command.encode("utf-8")):
         raise ValueError("command contains a control character")
-    label = b"ircbot-A2S-v1" if sealed else b"ircbot-A2-v1"
+    label = b"ircbot-A2S-v1"
 
     nonce = os.urandom(8).hex()
     pt = ("%d:%s:%s" % (int(time.time()), nonce, command)).encode("utf-8")
@@ -353,7 +353,7 @@ def _seal_command(key, bot_pub64, botnick, mynick, command, sealed):
         return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph_pub,
                     info=lbl + key.x_pub + bot_x_pub).derive(dh1 + dh2)
     km = kdf(label)
-    rk = kdf(b"ircbot-A2R-v1") if sealed else None
+    rk = kdf(b"ircbot-A2R-v1")
 
     iv = os.urandom(12)
     aad = (label + b"\0" + _lc(botnick).encode("utf-8") + b"\0" +
@@ -361,25 +361,17 @@ def _seal_command(key, bot_pub64, botnick, mynick, command, sealed):
     ct_tag = AESGCM(km).encrypt(iv, pt, aad)
 
     frame = eph_pub + iv + ct_tag
-    line = ("~A2S " if sealed else "~A2 ") + base64.b64encode(frame).decode("ascii")
+    line = "~A2S " + base64.b64encode(frame).decode("ascii")
     if len(line) > 400:
         raise ValueError("command is too long (%d > 400 chars on the wire)" % len(line))
     return line, rk
 
 
-def build_command(key, bot_pub64, botnick, mynick, command):
-    """Build one ~A2 sealed command.  `bot_pub64` is the bot's raw 64-byte
-    combined public key (as returned by open_lockbox).  Returns the line to
-    send.  Raises ValueError if the command must be refused (control byte,
-    or the finished line would exceed the 400-char budget)."""
-    return _seal_command(key, bot_pub64, botnick, mynick, command, False)[0]
-
-
 def build_sealed_command(key, bot_pub64, botnick, mynick, command):
-    """Build one ~A2S command: like ~A2, but the bot seals its replies to it
-    (~A2R).  Returns (line, reply_key), the key being HKDF(same ikm, eph_pub,
-    "ircbot-A2R-v1" || my_x || bot_x).  Raises ValueError like build_command."""
-    return _seal_command(key, bot_pub64, botnick, mynick, command, True)
+    """Build one ~A2S command: the bot seals its replies to it (~A2R).  Returns (line, reply_key), the key being HKDF(same ikm, eph_pub,
+    "ircbot-A2R-v1" || my_x || bot_x).  Raises ValueError if the command must
+    be refused (control byte, or the finished line would exceed 400 chars)."""
+    return _seal_command(key, bot_pub64, botnick, mynick, command)
 
 
 def open_reply(reply_key, botnick, mynick, b64):
@@ -462,10 +454,6 @@ _OWN_ECHO = {}    # frame typed for us into a bot chat -> the text as typed
 REPLY_KEY_TTL = 600       # seconds a ~A2S reply key lives after its last use
 MAX_REPLY_KEYS = 8        # reply keys kept per bot
 DEFAULT_MARKER = "\U0001F512"
-
-
-def _sealed_on():
-    return weechat.config_get_plugin("sealed_replies") != "off"
 
 
 def _marked(text):
@@ -704,11 +692,10 @@ def _xfer_chat_of(buffer):
 
 
 def _seal_for(ck, bot_nick, as_nick, key, bot_pub64, command_line):
-    """The frame for one command (~A2S with its reply key kept, or ~A2 when
-    sealed replies are off), or None if it must be refused (printed)."""
+    """The frame for one command (~A2S, its reply key kept), or None if it
+    must be refused (printed)."""
     try:
-        line, rk = _seal_command(key, bot_pub64, bot_nick, as_nick, command_line,
-                                 _sealed_on())
+        line, rk = _seal_command(key, bot_pub64, bot_nick, as_nick, command_line)
     except ValueError as exc:
         weechat.prnt("", "bot_auth: %s" % exc)
         return None
@@ -1086,8 +1073,6 @@ if weechat.register(SCRIPT_NAME, SCRIPT_AUTHOR, SCRIPT_VERSION, SCRIPT_LICENSE,
         weechat.config_set_plugin("keyfile", "")
     if not weechat.config_is_set_plugin("pinfile"):
         weechat.config_set_plugin("pinfile", "")
-    if not weechat.config_is_set_plugin("sealed_replies"):
-        weechat.config_set_plugin("sealed_replies", "on")
     if not weechat.config_is_set_plugin("sealed_marker"):
         weechat.config_set_plugin("sealed_marker", DEFAULT_MARKER)
     if not weechat.config_is_set_plugin("passwd_expire"):

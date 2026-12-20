@@ -185,12 +185,26 @@ pub fn isupport_parse(state: &mut BotState, params: &str) {
         }
         if tok.len() < 120 {
             isupport_token(&mut state.isup, tok);
+            // a NICKLEN above what the roster buffers hold (review CF-2)
+            if let Some(v) = tok.strip_prefix("NICKLEN=")
+                && all_digits(v)
+                && let Ok(n) = v.parse::<i64>()
+                && n > (MAX_MEMBER_NICK - 1) as i64
+            {
+                logm!(
+                    state,
+                    L_INFO,
+                    "[WARN] Server NICKLEN {} exceeds the {} this bot tracks; longer nicks are not enforced\n",
+                    n,
+                    MAX_MEMBER_NICK - 1
+                );
+            }
         }
     }
 }
 
 impl Isupport {
-    pub fn is_prefix_mode(&self, m: u8) -> bool {
+    fn is_prefix_mode(&self, m: u8) -> bool {
         m != 0 && self.prefix_modes.as_bytes().contains(&m)
     }
 
@@ -233,7 +247,7 @@ impl Isupport {
 // ---- live modes -----------------------------------------------------------------
 
 /// Bit of a mode letter in `Chan.live_flags`; 0 if it is not a letter.
-pub fn live_bit(letter: u8) -> u64 {
+fn live_bit(letter: u8) -> u64 {
     match letter {
         b'a'..=b'z' => 1u64 << (letter - b'a'),
         b'A'..=b'Z' => 1u64 << (26 + (letter - b'A')),
@@ -249,7 +263,7 @@ pub fn live_has(c: &Chan, letter: u8) -> bool {
 /// channel_live_reset(): free a channel's live ban list and flood windows and
 /// reset its live state.
 pub fn live_reset(c: &mut Chan) {
-    c.bans.clear();
+    c.bans = Vec::new();
     c.flood = Vec::new(); // flood windows start afresh with each stay
     c.live_flags = 0;
     c.live_key.clear();
@@ -356,7 +370,7 @@ pub fn who_body(c: &Chan) -> String {
     out
 }
 
-pub fn ban_add(state: &mut BotState, ci: usize, mask: &str, setter: &str, when: i64) {
+fn ban_add(state: &mut BotState, ci: usize, mask: &str, setter: &str, when: i64) {
     if mask.is_empty() || mask.len() >= MAX_MASK_LEN {
         return; // never store a clipped mask
     }
@@ -383,16 +397,18 @@ pub fn ban_add(state: &mut BotState, ci: usize, mask: &str, setter: &str, when: 
         mask: mask.to_string(),
         setter: trunc_string(setter, MAX_MEMBER_NICK + 32),
         when,
+        enf_check: true, // CE-7: a new ban is globbed against every member
+        enf_retry: false,
     });
 }
 
-pub fn ban_del(c: &mut Chan, mask: &str) {
+fn ban_del(c: &mut Chan, mask: &str) {
     if let Some(i) = c.bans.iter().position(|b| irc_eq(&b.mask, mask)) {
         c.bans.swap_remove(i);
     }
 }
 
-pub fn ban_list_end(c: &mut Chan) {
+fn ban_list_end(c: &mut Chan) {
     if !c.ban_list_open {
         c.bans.clear(); // 368 with no 367: the list is empty
     }
@@ -447,7 +463,7 @@ pub fn apply(state: &mut BotState, ci: usize, modes: &str, args: &str, from_324:
             if adding {
                 c.live_flags |= live_bit(b'k');
                 if let Some(a) = a {
-                    c.live_key = trunc_string(a, MAX_KEY);
+                    c.live_key = trunc_string(a, MAX_LIVE_KEY);
                 }
             } else {
                 c.live_flags &= !live_bit(b'k');
@@ -536,6 +552,7 @@ pub fn numeric(state: &mut BotState, command: &str, params: &str) {
         "368" => {
             ban_list_end(&mut state.chans[ci]);
             state.chans[ci].enf_dirty = true;
+            state.chans[ci].enf_all = true; // CE-7: a fresh list, one full ban sweep
         }
         // RPL_TOPIC "<me> <chan> :<topic>"
         "332" => {

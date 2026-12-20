@@ -1,6 +1,6 @@
 //! bot-auth — command-line client for ircbot's key-based admin/oper protocol
-//! (~A2A auth request, ~A2K lockbox, ~A2 / ~A2S sealed command, ~A2R sealed
-//! reply).  Also the backend that bot-auth.mrc drives for mIRC (as
+//! (~A2A auth request, ~A2K lockbox, ~A2S sealed command, ~A2R sealed
+//! reply; the plain-reply ~A2 command is refused by bots since 2.5.7).  Also the backend that bot-auth.mrc drives for mIRC (as
 //! bot-auth.exe).  The Rust port of ircbot/utils/bot-auth.c, byte for byte
 //! on the wire.  Protocol: irchub/docs/passwordless.md §4; the bot side is
 //! src/commands.rs (a2_handle_auth / a2_open_command).
@@ -20,15 +20,17 @@
 //!          "<bot pubkey> <fingerprint>".  With --pin, the bot key is checked
 //!          against / recorded in pinfile ("<lc botnick> <pubkey>" lines).
 //!   bot-auth cmd <keyfile> <botnick> <yournick> <botpubkey|@file>
-//!                [--sealed <replykeyfile>]
+//!                --sealed <replykeyfile>
 //!       -> reads ONE command line from stdin (never argv: ps(1) would show
-//!          it) and prints "~A2 <b64>"; send it:  /quote PRIVMSG <bot> :<line>
-//!          With --sealed it prints "~A2S <b64>" instead, which asks the bot
-//!          to seal its replies, and writes that command's reply key to
-//!          replykeyfile (created 0600; delete it when done).
-//!   bot-auth reply <replykeyfile> <botnick> <yournick>
+//!          it) and prints "~A2S <b64>"; send it:  /quote PRIVMSG <bot> :<line>
+//!          The bot seals its replies to it (~A2R); that command's reply key
+//!          is written to replykeyfile (created 0600; delete it when done).
+//!          --sealed is required: bots refuse the plain-reply ~A2 since 2.5.7.
+//!   bot-auth reply <replykeyfile> <botnick> <yournick> [<replykeyfile>...]
 //!       -> reads the bot's reply lines (raw IRC lines or just "~A2R <b64>")
-//!          from stdin and prints each reply in plaintext.
+//!          from stdin and prints each reply in plaintext.  Each line is
+//!          tried with every key file given (up to 8: the replies to several
+//!          commands, as mIRC collects them).
 //!   bot-auth fp <pubkey|file>
 //!       -> prints the key fingerprint (compare with the bot's 'status').
 //!   bot-auth unlock <keyfile> [--expire <1h|30m|6h|1d|secs|never>]
@@ -74,7 +76,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 const A2A_LABEL: &str = "ircbot-A2A-v1";
 const A2K_LABEL: &str = "ircbot-A2K-v1";
-const A2_LABEL: &str = "ircbot-A2-v1";
 const A2S_LABEL: &str = "ircbot-A2S-v1";
 const A2R_LABEL: &str = "ircbot-A2R-v1";
 const A2R_PT_MAX: usize = 264; // "<seq>:<more>:" + up to 240 bytes of text
@@ -131,6 +132,11 @@ fn b64dec(s: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(v.len())
 }
 
+/// A nick the bot's a2_context accepts: 1..cap-1 bytes (BA-11).
+fn nick_ok(s: &[u8], cap: usize) -> bool {
+    !s.is_empty() && s.len() < cap
+}
+
 /// ASCII lower-case, cut to cap-1 bytes.
 fn lc_copy(s: &[u8], cap: usize) -> Vec<u8> {
     s.iter()
@@ -147,13 +153,71 @@ fn fingerprint(pub_key: &[u8; KEY_LEN]) -> String {
     )
 }
 
+/// Read up to `max` bytes, stopping after a '\n', one byte at a time straight
+/// into `buf`: no buffered reader whose freed heap block would keep a
+/// passphrase or a private key (review BA-5).  Returns the bytes read.
+fn read_line_unbuf(f: &mut std::fs::File, max: usize, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    let mut c = [0u8; 1];
+    let mut n = 0;
+    while n < max {
+        match f.read(&mut c) {
+            Ok(0) => break,
+            Ok(_) => {
+                n += 1;
+                buf.push(c[0]);
+                if c[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                c.zeroize();
+                return Err(e);
+            }
+        }
+    }
+    c.zeroize();
+    Ok(n)
+}
+
+/// Open a secret file for reading; on unix never through a symlink (BA-5).
+fn open_secret(path: &OsString) -> std::io::Result<std::fs::File> {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    o.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    o.open(path)
+}
+
+/// fd 0 as an owned, unbuffered File (a dup of it): bytes read through it
+/// never pass std's 8 KiB stdin buffer, which is freed unwiped and never
+/// locked (RBA-1, RBA-6).  Only the handle is taken from std::io::stdin();
+/// nothing is ever read through it.
+fn stdin_unbuf() -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        Ok(std::fs::File::from(
+            std::io::stdin().as_fd().try_clone_to_owned()?,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        Ok(std::fs::File::from(
+            std::io::stdin().as_handle().try_clone_to_owned()?,
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// First line of a file (fgets(cap)), cut at the first of " \t\r\n"; None
 /// when unreadable or empty.
 fn read_first_line(path: &OsString, cap: usize) -> Option<Zeroizing<Vec<u8>>> {
-    let f = std::fs::File::open(path).ok()?;
+    let mut f = std::fs::File::open(path).ok()?;
     let mut line = Zeroizing::new(Vec::with_capacity(cap));
-    let mut r = std::io::BufReader::new(f).take(cap as u64 - 1);
-    if r.read_until(b'\n', &mut line).ok()? == 0 {
+    if read_line_unbuf(&mut f, cap - 1, &mut line).ok()? == 0 {
         return None;
     }
     let end = line
@@ -221,6 +285,9 @@ fn context(
     me: &[u8],
     extra: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
+    if !nick_ok(bot, 64) || !nick_ok(me, 64) {
+        return None; // empty or over-long: the bot refuses it too (BA-11)
+    }
     let mut v = Vec::with_capacity(cap);
     v.extend_from_slice(label.as_bytes());
     v.push(0);
@@ -304,29 +371,97 @@ fn irckey_open(k: &IrcKey, pass: &[u8], priv_key: &mut [u8; KEY_LEN]) -> bool {
     gcm_open(key.as_ref(), &k.nonce, &k.aad, priv_key, &k.ct[KEY_LEN..])
 }
 
+/// Prompt signals, as C's read_secret.  While a prompt runs, SIGINT, SIGTERM,
+/// SIGHUP and SIGQUIT store their number in PROMPT_STOP (the prompt restores
+/// the terminal, then exits 128 + sig) and SIGTSTP sets PROMPT_TSTP (restore,
+/// stop, echo off again on resume).  SIGTTIN and SIGTTOU keep their default
+/// action, so a run in the background stops instead of spinning on tcsetattr
+/// (RBA-2).  The prompt's actions are unregistered when it returns; since
+/// signal-hook cannot hand a signal back to SIG_DFL (an unregistered signal
+/// would be ignored), one permanent action per signal, armed only outside a
+/// prompt, does what C's handlers do there: _exit(128 + sig), or stop.
+#[cfg(unix)]
+static PROMPT_STOP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(unix)]
+static PROMPT_TSTP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(unix)]
+static OUTSIDE_PROMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+#[cfg(unix)]
+const PROMPT_TERM_SIGS: [i32; 4] = [
+    signal_hook::consts::SIGINT,
+    signal_hook::consts::SIGTERM,
+    signal_hook::consts::SIGHUP,
+    signal_hook::consts::SIGQUIT,
+];
+
+/// The prompt's signal actions; unregistered by `disarm` or on drop.
+#[cfg(unix)]
+struct PromptSignals(Vec<signal_hook::SigId>);
+
+#[cfg(unix)]
+impl PromptSignals {
+    fn arm() -> PromptSignals {
+        use std::sync::atomic::Ordering::SeqCst;
+        static FALLBACK: std::sync::Once = std::sync::Once::new();
+        FALLBACK.call_once(|| {
+            for sig in PROMPT_TERM_SIGS {
+                let _ = signal_hook::flag::register_conditional_shutdown(
+                    sig,
+                    128 + sig,
+                    &OUTSIDE_PROMPT,
+                );
+            }
+            let _ = signal_hook::flag::register_conditional_default(
+                signal_hook::consts::SIGTSTP,
+                &OUTSIDE_PROMPT,
+            );
+        });
+        PROMPT_STOP.store(0, SeqCst);
+        let mut ids = Vec::with_capacity(PROMPT_TERM_SIGS.len() + 1);
+        for sig in PROMPT_TERM_SIGS {
+            ids.extend(signal_hook::flag::register_usize(sig, &PROMPT_STOP, sig as usize).ok());
+        }
+        ids.extend(signal_hook::flag::register(signal_hook::consts::SIGTSTP, &PROMPT_TSTP).ok());
+        OUTSIDE_PROMPT.store(false, SeqCst);
+        // a Ctrl-Z before this point already stopped through the fallback
+        PROMPT_TSTP.store(false, SeqCst);
+        PromptSignals(ids)
+    }
+
+    /// Back to the outside-prompt actions; the signal that ended the prompt,
+    /// or 0.  Call it after the terminal is restored.
+    fn disarm(&mut self) -> usize {
+        use std::sync::atomic::Ordering::SeqCst;
+        OUTSIDE_PROMPT.store(true, SeqCst);
+        for id in self.0.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+        PROMPT_STOP.load(SeqCst)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PromptSignals {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
 /// One line from the terminal with echo off; None with no terminal, on EOF
 /// or when longer than PASS_MAX.
 #[cfg(unix)]
 fn read_secret(prompt: &str) -> Option<Zeroizing<Vec<u8>>> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
     use std::os::fd::AsFd;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     let mut tty = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .ok()?;
     let saved = tcgetattr(tty.as_fd()).ok()?;
-    let stop = Arc::new(AtomicBool::new(false));
-    for sig in [
-        signal_hook::consts::SIGINT,
-        signal_hook::consts::SIGTERM,
-        signal_hook::consts::SIGHUP,
-        signal_hook::consts::SIGQUIT,
-    ] {
-        let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
-    }
+    let mut sigs = PromptSignals::arm();
     let mut t = saved.clone();
     t.local_flags.remove(LocalFlags::ECHO | LocalFlags::ECHONL);
     t.local_flags.insert(LocalFlags::ICANON);
@@ -335,7 +470,25 @@ fn read_secret(prompt: &str) -> Option<Zeroizing<Vec<u8>>> {
     let mut buf = Zeroizing::new(Vec::with_capacity(PASS_MAX + 1));
     let (mut nl, mut too_long) = (false, false);
     let mut c = [0u8; 1];
-    while !stop.load(Ordering::Relaxed) {
+    while PROMPT_STOP.load(Ordering::Relaxed) == 0 {
+        if PROMPT_TSTP.swap(false, Ordering::Relaxed) {
+            // Ctrl-Z at the prompt: hand the terminal back as it was, stop,
+            // and on resume turn echo off again so the rest of the passphrase
+            // is not shown (review BA-4, as readpassphrase(3)).
+            let _ = tcsetattr(tty.as_fd(), SetArg::TCSAFLUSH, &saved);
+            let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);
+            let _ = tcsetattr(tty.as_fd(), SetArg::TCSAFLUSH, &t);
+            continue;
+        }
+        // wake at least every 100 ms to see a signal's flag (the handlers
+        // restart the read)
+        let mut fds = [PollFd::new(tty.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, PollTimeout::from(100u8)) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        }
         match tty.read(&mut c) {
             Ok(0) => break,
             Ok(_) if c[0] == b'\n' => {
@@ -349,11 +502,12 @@ fn read_secret(prompt: &str) -> Option<Zeroizing<Vec<u8>>> {
         }
     }
     let _ = tcsetattr(tty.as_fd(), SetArg::TCSAFLUSH, &saved);
+    let sig = sigs.disarm();
     let _ = tty.write_all(b"\n");
     c.zeroize();
-    if stop.load(Ordering::Relaxed) {
+    if sig != 0 {
         drop(buf);
-        std::process::exit(130);
+        std::process::exit(128 + sig as i32);
     }
     if buf.last() == Some(&b'\r') {
         buf.pop();
@@ -376,7 +530,7 @@ fn read_secret(_prompt: &str) -> Option<Zeroizing<Vec<u8>>> {
 
 /// A passphrase from the first line of a file only its owner can read.
 fn file_secret(path: &OsString) -> Option<Zeroizing<Vec<u8>>> {
-    let f = std::fs::File::open(path).ok()?;
+    let mut f = open_secret(path).ok()?;
     #[cfg(unix)]
     {
         let md = f.metadata().ok()?;
@@ -388,9 +542,8 @@ fn file_secret(path: &OsString) -> Option<Zeroizing<Vec<u8>>> {
             return None;
         }
     }
-    let mut buf = Zeroizing::new(Vec::with_capacity(PASS_MAX + 1));
-    let mut r = std::io::BufReader::new(f).take(PASS_MAX as u64 + 2);
-    r.read_until(b'\n', &mut buf).ok()?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(PASS_MAX + 2));
+    read_line_unbuf(&mut f, PASS_MAX + 2, &mut buf).ok()?;
     if buf.last() == Some(&b'\n') {
         buf.pop();
     } else if buf.len() > PASS_MAX {
@@ -535,10 +688,9 @@ fn holder_call(_name: &str, _op: u8, _payload: &[u8]) -> Option<Zeroizing<Vec<u8
 
 /// The whole first line of keyfile (CR/LF removed).
 fn read_key_line(path: &OsString) -> Result<Zeroizing<Vec<u8>>, Die> {
-    let f = std::fs::File::open(path).map_err(|_| Die(1, "cannot read the key file"))?;
+    let mut f = std::fs::File::open(path).map_err(|_| Die(1, "cannot read the key file"))?;
     let mut line = Zeroizing::new(Vec::with_capacity(IRCKEY_LINE_MAX + 2));
-    let mut r = std::io::BufReader::new(f).take(IRCKEY_LINE_MAX as u64 + 1);
-    if r.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
+    if read_line_unbuf(&mut f, IRCKEY_LINE_MAX + 1, &mut line).unwrap_or(0) == 0 {
         return Err(Die(1, "cannot read the key file"));
     }
     let end = line
@@ -680,12 +832,14 @@ fn after_at(arg: &OsString) -> OsString {
 }
 
 /// A bot public key given inline (88 chars) or as @file.
-fn load_pub(arg: &OsString) -> Result<[u8; KEY_LEN], Die> {
+/// A bot public key given inline (88 chars) or as @file; `file_fallback`
+/// (only `fp`) also tries a bare argument as a file first (BA-9).
+fn load_pub(arg: &OsString, file_fallback: bool) -> Result<[u8; KEY_LEN], Die> {
     let a = arg.as_encoded_bytes();
     let line = if a.first() == Some(&b'@') {
         read_first_line(&after_at(arg), 256).ok_or(Die(1, "cannot read the pubkey file"))?
     } else {
-        match read_first_line(arg, 256) {
+        match file_fallback.then(|| read_first_line(arg, 256)).flatten() {
             Some(l) => l,
             // snprintf(line, 256, "%s", arg)
             None => Zeroizing::new(a[..a.len().min(255)].to_vec()),
@@ -767,7 +921,23 @@ fn fgets_chunks(data: &[u8], cap: usize) -> impl Iterator<Item = &[u8]> {
 fn pin_check(pinfile: &OsString, bot: &[u8], pub_key: &[u8; KEY_LEN]) -> Res {
     let want = b64enc(pub_key);
     let lbot = lc_copy(bot, 64);
-    if let Ok(data) = std::fs::read(pinfile) {
+    if let Ok(mut f) = std::fs::File::open(pinfile) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // a pin file others can write could carry a pre-pinned MITM key (BA-10)
+            let owner_ok = f
+                .metadata()
+                .is_ok_and(|m| m.uid() == nix::unistd::getuid().as_raw() && m.mode() & 0o022 == 0);
+            if !owner_ok {
+                return Err(Die(
+                    1,
+                    "the pin file must be owned by you and not writable by others",
+                ));
+            }
+        }
+        let mut data = Vec::new();
+        let _ = f.read_to_end(&mut data);
         for line in fgets_chunks(&data, 256) {
             // %s stops at a NUL: sscanf sees the string up to it.
             let line = &line[..line.iter().position(|&c| c == 0).unwrap_or(line.len())];
@@ -809,7 +979,9 @@ fn pin_check(pinfile: &OsString, bot: &[u8], pub_key: &[u8; KEY_LEN]) -> Res {
     rec.push(b' ');
     rec.extend_from_slice(want.as_bytes());
     rec.push(b'\n');
-    let _ = f.write_all(&rec);
+    if f.write_all(&rec).and_then(|()| f.flush()).is_err() {
+        return Err(Die(1, "cannot write the pin file"));
+    }
     Ok(0)
 }
 
@@ -865,11 +1037,14 @@ fn cmd_open(
 /// fgets(line_in, MAX_CMD + 2, stdin) and feof(stdin) afterwards.
 fn read_cmd_line() -> (Zeroizing<Vec<u8>>, bool) {
     let mut buf = Zeroizing::new(Vec::with_capacity(MAX_CMD + 1));
-    let mut stdin = std::io::stdin().lock();
+    let Ok(mut stdin) = stdin_unbuf() else {
+        return (buf, true);
+    };
     let mut eof = false;
     let mut c = [0u8; 1];
     while buf.len() < MAX_CMD + 1 {
         match stdin.read(&mut c) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Ok(0) | Err(_) => {
                 eof = true;
                 break;
@@ -886,21 +1061,11 @@ fn read_cmd_line() -> (Zeroizing<Vec<u8>>, bool) {
     (buf, eof)
 }
 
-/// With rkfile: a ~A2S frame, and its reply key HKDF(ikm, eph_pub, A2R_LABEL
-/// || user_x || bot_x) written to rkfile (0600) for `bot-auth reply`.
-fn cmd_cmd(
-    keyfile: &OsString,
-    bot: &[u8],
-    me: &[u8],
-    botpub: &OsString,
-    rkfile: Option<&OsString>,
-) -> Res {
-    let label = if rkfile.is_some() {
-        A2S_LABEL
-    } else {
-        A2_LABEL
-    };
-    let bpub = load_pub(botpub)?;
+/// A ~A2S frame, and its reply key HKDF(ikm, eph_pub, A2R_LABEL || user_x ||
+/// bot_x) written to rkfile (0600) for `bot-auth reply`.
+fn cmd_cmd(keyfile: &OsString, bot: &[u8], me: &[u8], botpub: &OsString, rkfile: &OsString) -> Res {
+    let label = A2S_LABEL;
+    let bpub = load_pub(botpub, false)?;
     let (line_in, eof) = read_cmd_line();
     if line_in.is_empty() && eof {
         return Err(Die(1, "no command on stdin"));
@@ -935,7 +1100,8 @@ fn cmd_cmd(
     let mut info = label.as_bytes().to_vec();
     info.extend_from_slice(&k.pub_key[32..]);
     info.extend_from_slice(&bpub[32..]);
-    let mut frame = vec![0u8; 44 + pl + 16];
+    // holds the plaintext until it is sealed in place
+    let mut frame = Zeroizing::new(vec![0u8; 44 + pl + 16]);
     let mut rk = None;
     let ok = (|| {
         let mut eph = Zeroizing::new([0u8; 32]);
@@ -952,11 +1118,11 @@ fn cmd_cmd(
         body[..pl].copy_from_slice(&pt);
         let tag = gcm_seal(key.as_ref(), &head[32..44], &aad, &mut body[..pl])?;
         body[pl..].copy_from_slice(&tag);
-        if rkfile.is_some() {
-            // A2S_LABEL and A2R_LABEL are the same length.
-            info[..A2R_LABEL.len()].copy_from_slice(A2R_LABEL.as_bytes());
-            rk = Some(hkdf(ikm.as_ref(), &eph_pub, &info)?);
-        }
+        // the whole info rebuilt, never the A2S one patched (BA-8)
+        info = A2R_LABEL.as_bytes().to_vec();
+        info.extend_from_slice(&k.pub_key[32..]);
+        info.extend_from_slice(&bpub[32..]);
+        rk = Some(hkdf(ikm.as_ref(), &eph_pub, &info)?);
         Some(())
     })()
     .is_some();
@@ -966,24 +1132,48 @@ fn cmd_cmd(
         return Err(Die(2, "sealing failed"));
     }
     let out = b64enc(&frame);
-    if out.len() + if rkfile.is_some() { 5 } else { 4 } > MAX_LINE {
+    if out.len() + 5 > MAX_LINE {
         return Err(Die(
             1,
             "command too long for one IRC line (keep it under ~200 chars)",
         ));
     }
-    if let (Some(path), Some(rk)) = (rkfile, rk) {
-        let rb = Zeroizing::new(format!("{}\n", b64enc(rk.as_ref())));
+    if let Some(rk) = rk {
+        let path = rkfile;
+        // base64 straight into a fixed Zeroizing buffer: no String that
+        // regrows or temporary left in freed heap (RBA-4)
+        let mut rb = Zeroizing::new([0u8; 48]);
+        let Ok(rl) = STANDARD.encode_slice(rk.as_ref(), &mut rb[..44]) else {
+            return Err(Die(2, "encoding failed"));
+        };
+        rb[rl] = b'\n';
         drop(rk);
         let mut o = OpenOptions::new();
-        o.write(true).create(true).truncate(true);
+        // A fresh file only, never through a symlink or into a pre-made file
+        // (review BA-2): the key is per command, so an existing one is an error.
         #[cfg(unix)]
-        o.mode(0o600);
-        let wrote = match o.open(path) {
+        o.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+        #[cfg(not(unix))]
+        o.write(true).create(true).truncate(true);
+        let opened = o.open(path);
+        #[cfg(unix)]
+        if opened
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+        {
+            return Err(Die(
+                1,
+                "the reply key file already exists: remove it or pick another name",
+            ));
+        }
+        let wrote = match opened {
             Ok(mut f) => {
                 #[cfg(unix)]
                 let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-                f.write_all(rb.as_bytes()).is_ok() && f.flush().is_ok()
+                f.write_all(&rb[..=rl]).is_ok() && f.flush().is_ok()
             }
             Err(_) => false,
         };
@@ -991,7 +1181,7 @@ fn cmd_cmd(
             return Err(Die(1, "cannot write the reply key file"));
         }
     }
-    println!("{} {out}", if rkfile.is_some() { "~A2S" } else { "~A2" });
+    println!("~A2S {out}");
     Ok(0)
 }
 
@@ -1026,19 +1216,29 @@ fn strtoul(s: &[u8]) -> (u64, usize) {
     (if neg { v.wrapping_neg() } else { v }, i)
 }
 
-/// Open the bot's ~A2R replies to one ~A2S command (its reply key in
-/// rkfile): "<seq>:<more>:<text>" pieces, seq rising (a repeat is dropped),
-/// pieces with more = 1 joined to the next.  Control bytes are shown as '?'.
-/// Exit 2 if any ~A2R line did not open.
-fn cmd_reply(rkfile: &OsString, bot: &[u8], me: &[u8]) -> Res {
-    let mut rk = Zeroizing::new([0u8; 32]);
-    let Some(line) = read_first_line(rkfile, 2048) else {
-        return Err(Die(1, "cannot read the reply key file"));
-    };
-    let kl = b64dec(&line, rk.as_mut());
-    drop(line);
-    if kl != Some(32) {
-        return Err(Die(1, "not a reply key file (from bot-auth cmd --sealed)"));
+const REPLY_KEYS_MAX: usize = 8;
+
+/// Open the bot's ~A2R replies to ~A2S commands (their reply keys in
+/// rkfiles, each line tried with every key): "<seq>:<more>:<text>" pieces,
+/// seq rising (a repeat is dropped), pieces with more = 1 joined to the
+/// next.  Control bytes are shown as '?'.  Exit 2 if any ~A2R line did not
+/// open.
+fn cmd_reply(rkfiles: &[&OsString], bot: &[u8], me: &[u8]) -> Res {
+    if rkfiles.is_empty() || rkfiles.len() > REPLY_KEYS_MAX {
+        return Err(Die(1, "give 1 to 8 reply key files"));
+    }
+    let mut rks: Vec<Zeroizing<[u8; 32]>> = Vec::with_capacity(rkfiles.len());
+    for f in rkfiles {
+        let mut rk = Zeroizing::new([0u8; 32]);
+        let Some(line) = read_first_line(f, 2048) else {
+            return Err(Die(1, "cannot read the reply key file"));
+        };
+        let kl = b64dec(&line, rk.as_mut());
+        drop(line);
+        if kl != Some(32) {
+            return Err(Die(1, "not a reply key file (from bot-auth cmd --sealed)"));
+        }
+        rks.push(rk);
     }
     let Some(aad) = context(160, A2R_LABEL, bot, me, None) else {
         return Err(Die(1, "bot nick or your nick too long"));
@@ -1047,9 +1247,12 @@ fn cmd_reply(rkfile: &OsString, bot: &[u8], me: &[u8]) -> Res {
     let mut stdin = std::io::stdin().lock();
     let mut line = Zeroizing::new(Vec::<u8>::with_capacity(2048));
     let mut out = std::io::stdout().lock();
+    // seq counts per command, so per key; one joined line, closed when the
+    // next piece is another command's
     let mut joined = Zeroizing::new(Vec::<u8>::with_capacity(8192));
-    let mut next: u64 = 0;
-    let mut seen = false;
+    let mut next = [0u64; REPLY_KEYS_MAX];
+    let mut seen = [false; REPLY_KEYS_MAX];
+    let mut last: Option<usize> = None;
     let mut bad = 0;
     // while (fgets(line, 2048, stdin)): one line, or 2047 bytes of one
     loop {
@@ -1073,13 +1276,20 @@ fn cmd_reply(rkfile: &OsString, bot: &[u8], me: &[u8]) -> Res {
         let opened = match fl {
             Some(fl) if fl >= 28 && fl - 28 <= A2R_PT_MAX => {
                 let n = fl - 28;
-                let (iv, rest) = fr.split_at_mut(12);
-                let (ct, tag) = rest.split_at_mut(n);
-                gcm_open(rk.as_ref(), iv, &aad, ct, &tag[..16]).then_some(n)
+                // every key in turn; a failed open leaves the frame as it was
+                let snapshot = Zeroizing::new(*fr);
+                rks.iter()
+                    .position(|rk| {
+                        fr.copy_from_slice(snapshot.as_ref());
+                        let (iv, rest) = fr.split_at_mut(12);
+                        let (ct, tag) = rest.split_at_mut(n);
+                        gcm_open(rk.as_ref(), iv, &aad, ct, &tag[..16])
+                    })
+                    .map(|k| (n, k))
             }
             _ => None,
         };
-        let Some(n) = opened else {
+        let Some((n, k)) = opened else {
             eprintln!(
                 "bot-auth: an ~A2R line did not open (a reply to another command, or the wrong nicks)"
             );
@@ -1096,18 +1306,19 @@ fn cmd_reply(rkfile: &OsString, bot: &[u8], me: &[u8]) -> Res {
             bad += 1;
             continue;
         }
-        if seen && seq < next {
+        if seen[k] && seq < next[k] {
             // a repeat of a piece already shown
             continue;
         }
-        if seen && seq != next && !joined.is_empty() {
+        if !joined.is_empty() && (last != Some(k) || (seen[k] && seq != next[k])) {
             // a piece went missing
             let _ = out.write_all(&joined);
             let _ = out.write_all(b" [...]\n");
             joined.clear();
         }
-        next = seq.wrapping_add(1);
-        seen = true;
+        next[k] = seq.wrapping_add(1);
+        seen[k] = true;
+        last = Some(k);
         for &t in &pt[e + 3..] {
             if joined.len() >= 8192 - 1 {
                 break;
@@ -1129,7 +1340,7 @@ fn cmd_reply(rkfile: &OsString, bot: &[u8], me: &[u8]) -> Res {
 }
 
 fn cmd_fp(arg: &OsString) -> Res {
-    let pub_key = load_pub(arg)?;
+    let pub_key = load_pub(arg, true)?;
     println!("{}", fingerprint(&pub_key));
     Ok(0)
 }
@@ -1215,8 +1426,9 @@ fn cmd_hold(name: &[u8], deadline: &[u8]) -> Res {
         held: None,
     };
     let _lock = region::lock(k.priv_key.as_ptr(), KEY_LEN).ok();
-    std::io::stdin()
-        .read_exact(k.priv_key.as_mut())
+    // an owned unbuffered fd, never std's buffered stdin (RBA-1)
+    stdin_unbuf()
+        .and_then(|mut f| f.read_exact(k.priv_key.as_mut()))
         .map_err(|_| Die(1, "no key on stdin"))?;
     k.pub_key = derive_pub(&k.priv_key);
     let _ = nix::unistd::setsid();
@@ -1233,6 +1445,7 @@ fn cmd_hold(name: &[u8], deadline: &[u8]) -> Res {
         signal_hook::consts::SIGINT,
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGQUIT, // else it dies and leaves the socket (BA-12)
     ] {
         let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
     }
@@ -1300,8 +1513,9 @@ fn cmd_hold(name: &[u8], deadline: &[u8]) -> Res {
         held: None,
     };
     let _lock = region::lock(k.priv_key.as_ptr(), KEY_LEN).ok();
-    std::io::stdin()
-        .read_exact(k.priv_key.as_mut())
+    // an owned unbuffered fd, never std's buffered stdin (RBA-1)
+    stdin_unbuf()
+        .and_then(|mut f| f.read_exact(k.priv_key.as_mut()))
         .map_err(|_| Die(1, "no key on stdin"))?;
     k.pub_key = derive_pub(&k.priv_key);
     let sd = current_sid()
@@ -1373,6 +1587,37 @@ fn cmd_unlock(keyfile: &OsString, expire: Option<&[u8]>, passfile: Option<&OsStr
         return Ok(0);
     }
     let k = load_key_ex(keyfile, false, passfile)?;
+    // One unlock at a time per key (review BA-3): the lock is held for the
+    // whole bind and, inherited by the holder child, for its life, so a second
+    // unlock can never unlink a live holder's socket.
+    #[cfg(unix)]
+    let _holder_lock = {
+        use std::os::fd::AsFd;
+        let lf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .open(format!("{name}.lock"))
+            .ok()
+            .filter(|f| f.try_lock().is_ok());
+        let Some(lf) = lf else {
+            return Err(Die(
+                1,
+                "another unlock of this key is running (or its lock file is unusable)",
+            ));
+        };
+        // the holder child must inherit it
+        let _ = nix::fcntl::fcntl(
+            lf.as_fd(),
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        );
+        if holder_call(&name, b'T', &[]).is_some() {
+            return Err(Die(1, "this key was unlocked by another run meanwhile"));
+        }
+        lf
+    };
     let deadline = if secs > 0 { now() + secs } else { 0 };
     let exe = std::env::current_exe().map_err(|_| Die(1, "cannot start the key holder"))?;
     let mut cmd = std::process::Command::new(exe);
@@ -1453,9 +1698,10 @@ fn usage() -> Res {
     eprintln!(
         "usage: bot-auth auth <keyfile> <botnick> <yournick>\n\
          \x20      bot-auth open <keyfile> <botnick> <yournick> <ts:nonce> <~A2K reply> [--pin <pinfile>]\n\
-         \x20      bot-auth cmd  <keyfile> <botnick> <yournick> <botpubkey|@file> [--sealed <replykeyfile>]\n\
+         \x20      bot-auth cmd  <keyfile> <botnick> <yournick> <botpubkey|@file> --sealed <replykeyfile>\n\
          \x20                    (command on stdin)\n\
-         \x20      bot-auth reply <replykeyfile> <botnick> <yournick>   (~A2R lines on stdin)\n\
+         \x20      bot-auth reply <replykeyfile> <botnick> <yournick> [<replykeyfile>...]\n\
+         \x20                    (~A2R lines on stdin; up to 8 key files)\n\
          \x20      bot-auth fp   <pubkey|file>\n\
          \x20      bot-auth unlock <keyfile> [--expire <30m|1h|6h|1d|secs|never>] [--passphrase-file <f>]\n\
          \x20      bot-auth lock   <keyfile>\n\
@@ -1485,11 +1731,16 @@ fn run() -> Res {
             };
             cmd_open(&argv[2], b(3), b(4), b(5), b(6), pin)
         }
-        (b"cmd", 6) => cmd_cmd(&argv[2], b(3), b(4), &argv[5], None),
-        (b"cmd", 8) if b(6) == b"--sealed" => {
-            cmd_cmd(&argv[2], b(3), b(4), &argv[5], Some(&argv[7]))
+        (b"cmd", 6) => Err(Die(
+            1,
+            "commands are sealed only: add --sealed <replykeyfile> (bots refuse the plain-reply ~A2 since 2.5.7)",
+        )),
+        (b"cmd", 8) if b(6) == b"--sealed" => cmd_cmd(&argv[2], b(3), b(4), &argv[5], &argv[7]),
+        (b"reply", n) if (5..=4 + REPLY_KEYS_MAX).contains(&n) => {
+            let mut files: Vec<&OsString> = vec![&argv[2]];
+            files.extend(argv[5..].iter());
+            cmd_reply(&files, b(3), b(4))
         }
-        (b"reply", 5) => cmd_reply(&argv[2], b(3), b(4)),
         (b"fp", 3) => cmd_fp(&argv[2]),
         (b"unlock", n) if n >= 3 => {
             let (mut exp, mut pf) = (None, None);

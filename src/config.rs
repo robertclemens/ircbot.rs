@@ -13,12 +13,24 @@ use zeroize::Zeroizing;
 
 use crate::consts::*;
 use crate::crypto::{self, Key32};
-use crate::cstr::{Scan, atoll, is_uuid, now, split_fields, strtoll, trunc_string};
+use crate::cstr::{Scan, is_uuid, now, split_fields, strtoll, trunc_string};
 use crate::secret::Locked;
 use crate::state::{
-    BotState, ChanStatus, HubEntry, MaskRecord, TrustedBot, UserLine, UserRecord, lww_accepts,
+    BotState, ChanStatus, HubEntry, MaskRecord, TrustedBot, UserLine, UserRecord, lww_accepts_ckey,
 };
 use crate::{access, chancfg, channel, field_codec, hub_client, logm};
+
+/// One strict stamp parser for replicated records (review 2026-12-13 CG-7,
+/// HC-14): digits only (a trailing CR/LF is tolerated), at most 18 of them so
+/// it cannot overflow, and so never negative.  Anything else is refused.  C
+/// `stamp_parse`.
+pub fn stamp_parse(s: &str) -> Option<i64> {
+    let s = s.trim_end_matches(['\n', '\r']);
+    if s.is_empty() || s.len() > 18 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
 
 /// A key-shaped field: Some(b64) only if it is exactly a valid key.
 fn field_pubkey(f: &str) -> Option<String> {
@@ -50,8 +62,8 @@ pub fn parse_user_line(data: &str) -> Option<UserLine> {
         out.has_pubkey = true;
     }
     out.is_active = f[3] == "add";
-    out.last_seen = atoll(f[4]);
-    out.timestamp = atoll(f[5]);
+    out.last_seen = stamp_parse(f[4])?;
+    out.timestamp = stamp_parse(f[5])?;
     Some(out)
 }
 
@@ -85,22 +97,22 @@ pub fn parse_bot_line(data: &str) -> Option<TrustedBot> {
         mask: field_codec::unescape(f[0]).into_owned(),
         ..TrustedBot::default()
     };
-    if f[1].len() >= UUID_BUF {
+    // A bot row is a uuid (or the empty uuid of a standalone mask) and, when a
+    // key is present, a valid one -- as the user line does (CG-6).
+    if !f[1].is_empty() && !is_uuid(f[1]) {
         return None;
     }
     out.uuid = f[1].to_string();
-    if !f[2].is_empty()
-        && let Some(k) = field_pubkey(f[2]).and_then(|b| crypto::pubkey_b64_decode(&b))
-    {
-        out.pub_key = k;
+    if !f[2].is_empty() {
+        out.pub_key = field_pubkey(f[2]).and_then(|b| crypto::pubkey_b64_decode(&b))?;
         out.has_pub = true;
     }
-    out.ts = atoll(f[3]);
+    out.ts = stamp_parse(f[3])?;
     Some(out)
 }
 
 /// One trusted bot as a full "b|...\n" line (new format).
-pub fn format_bot_line(tb: &TrustedBot) -> String {
+fn format_bot_line(tb: &TrustedBot) -> String {
     let pb = if tb.has_pub {
         crypto::b64_encode(&tb.pub_key)
     } else {
@@ -128,7 +140,7 @@ pub fn format_mask_line(m: &MaskRecord) -> String {
 }
 
 /// Keep only [a-zA-Z0-9] of an opt-flag string, at most MAX_OPT_FLAGS.
-pub fn clean_opt_flags(s: &str) -> String {
+fn clean_opt_flags(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .take(MAX_OPT_FLAGS)
@@ -137,7 +149,7 @@ pub fn clean_opt_flags(s: &str) -> String {
 
 /// Parse "O|<flags>|<ts>" data (also the hub's form).  "O||<ts>" is a
 /// persisted clear.  None when sscanf would have matched nothing.
-pub fn parse_opt_line(data: &str) -> Option<(String, i64)> {
+fn parse_opt_line(data: &str) -> Option<(String, i64)> {
     if let Some(rest) = data.strip_prefix('|') {
         let (v, used) = strtoll(rest);
         return (used > 0).then(|| (String::new(), v));
@@ -149,6 +161,21 @@ pub fn parse_opt_line(data: &str) -> Option<(String, i64)> {
     } else {
         0
     };
+    Some((clean_opt_flags(flags), ts))
+}
+
+/// The O line as the hub's sync sends it: both fields must scan (sscanf == 2),
+/// so a flags-only line is refused instead of taken at ts 0 (HC-14).
+pub fn parse_opt_line_strict(data: &str) -> Option<(String, i64)> {
+    if data.starts_with('|') {
+        return parse_opt_line(data);
+    }
+    let mut sc = Scan::new(data);
+    let flags = sc.set_not(MAX_OPT_FLAGS, b"|")?;
+    if !sc.lit(b'|') {
+        return None;
+    }
+    let ts = sc.int()?;
     Some((clean_opt_flags(flags), ts))
 }
 
@@ -486,7 +513,21 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
     let Some(plaintext) = decrypt_file(state, password, filename) else {
         return false;
     };
-    let text = Zeroizing::new(String::from_utf8_lossy(&plaintext).into_owned());
+    // from_utf8_lossy, built in a buffer sized once (the exact length, or for
+    // invalid UTF-8 the worst case of every byte a 3-byte U+FFFD) so it never
+    // regrows and frees a partial plaintext copy unwiped.
+    let cap = if std::str::from_utf8(&plaintext).is_ok() {
+        plaintext.len()
+    } else {
+        plaintext.len().saturating_mul(3)
+    };
+    let mut text = Zeroizing::new(String::with_capacity(cap));
+    for chunk in plaintext.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
     drop(plaintext);
     if !version_check(state, filename, &text) {
         key_forget();
@@ -503,13 +544,33 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
             .strip_prefix("uf|")
             .or_else(|| line.strip_prefix("uc|"))
         {
-            if access::ingest(state, line.as_bytes()[1] as char, body, false).is_none() {
+            if access::ingest(state, line.as_bytes()[1] as char, body).is_none() {
                 logm!(
                     state,
                     L_INFO,
                     "[CFG] Ignoring invalid {}| line\n",
                     &line[..2]
                 );
+            }
+            continue;
+        }
+        // kn|<b64>: a rekey the hub has not confirmed (2.5.7, CM-4).  A 2.5.6
+        // bot skips the line and its rewrite drops it.
+        if let Some(data) = line.strip_prefix("kn|") {
+            match crypto::b64_decode(data) {
+                Some(dec) if dec.len() == HUB_KEY_RAW_LEN && data.len() < MAX_HUB_KEY_SIZE => {
+                    // Written in place: a key already held (a second kn| line)
+                    // is wiped first.
+                    state.hub_key_pending.set_str(data);
+                    let mut raw = [0u8; HUB_KEY_RAW_LEN];
+                    raw.copy_from_slice(&dec);
+                    state.hub_key_pending_raw.set(&raw);
+                    crypto::wipe(&mut raw);
+                    if !crate::hub_client::rekey_pub_set(state) {
+                        crate::hub_client::rekey_clear(state);
+                    }
+                }
+                _ => logm!(state, L_INFO, "[CFG] Ignoring invalid kn| line\n"),
             }
             continue;
         }
@@ -527,7 +588,17 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
             // dials it)
             b's' => {
                 if state.local_servers.len() < MAX_SERVERS {
-                    state.local_servers.push(data.to_string());
+                    // must parse as host[:port], and an entry already listed
+                    // (same host and port) is not added twice (review IC-5, PL-3)
+                    if crate::pool_rec::hostport_parse(data).is_none() {
+                        logm!(state, L_INFO, "[CFG] Ignoring invalid s| server entry\n");
+                    } else if !state
+                        .local_servers
+                        .iter()
+                        .any(|s| crate::pool::local_same(s, data))
+                    {
+                        state.local_servers.push(data.to_string());
+                    }
                 }
             }
             // N|/S|/R|: the hub's server pool and our order, cached (pool.rs)
@@ -544,20 +615,42 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
             // P|1: local s| already offered to the pool
             b'P' => state.pool_migrated = data == "1",
             b'c' => {
-                if let Some((mut chan, key, op, ts)) = parse_cfg_chan(data) {
+                // a name field over the scan width would read as a broken line
+                if data.split('|').next().is_some_and(|n| n.len() >= MAX_CHAN) {
+                    logm!(
+                        state,
+                        L_INFO,
+                        "[CFG] Ignoring a c| line with an over-long name\n"
+                    );
+                } else if let Some((mut chan, key, op, ts)) = parse_cfg_chan(data) {
+                    if !crate::chancmd::key_valid(&key) {
+                        logm!(
+                            state,
+                            L_INFO,
+                            "[CFG] Ignoring a c| line with an invalid key\n"
+                        );
+                        continue;
+                    }
                     field_codec::unescape_inplace(&mut chan);
                     // Channel names match regardless of ASCII case (D39): a
                     // file that holds both "#Chan" and "#chan" merges into
                     // one entry, the newest stamp winning (the first
                     // writer's spelling is kept).
-                    let is_add = op != "del";
+                    let is_add = op == "add"; // as the hub path does (CG-2)
                     let eff_ts = if ts > 0 { ts } else { now() };
                     if let Some(ci) = channel::find(state, &chan) {
                         let c = &mut state.chans[ci];
                         // timestamp 0 = a C| line got here first (held
                         // unmanaged)
                         if c.timestamp == 0
-                            || lww_accepts(eff_ts, is_add, c.timestamp, c.is_managed)
+                            || lww_accepts_ckey(
+                                eff_ts,
+                                is_add,
+                                &key,
+                                c.timestamp,
+                                c.is_managed,
+                                &c.ckey,
+                            )
                         {
                             c.ckey = trunc_string(&key, MAX_KEY);
                             c.is_managed = is_add;
@@ -643,7 +736,9 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
             b'h' => load_hub_line(state, data),
             b'k' => match crypto::b64_decode(data) {
                 Some(dec) if dec.len() == HUB_KEY_RAW_LEN => {
-                    *state.hub_key = trunc_string(data, MAX_HUB_KEY_SIZE);
+                    // Written in place (cut as C usnprintf): a key already
+                    // held is wiped first.
+                    state.hub_key.set_str(data);
                     let mut raw = [0u8; HUB_KEY_RAW_LEN];
                     raw.copy_from_slice(&dec);
                     state.hub_key_raw.set(&raw);
@@ -693,10 +788,10 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
     // Identity key: a standalone config from before bots had keys gets one
     // minted here.  A hub-managed bot without one must re-run -setup.
     let mut identity_minted = false;
-    if state.hub_key.is_empty() && state.hubs.is_empty() {
+    if state.hub_key.as_str().is_empty() && state.hubs.is_empty() {
         match crypto::generate_combined_keypair() {
             Some((priv_key, _)) => {
-                *state.hub_key = crypto::b64_encode(priv_key.as_ref());
+                crate::state::key_b64_set(&mut state.hub_key, &priv_key);
                 state.hub_key_raw.set(&priv_key);
                 identity_minted = true;
             }
@@ -778,15 +873,26 @@ fn load_mask_line(state: &mut BotState, data: &str) {
         return;
     }
     let f = split_fields(data, 5);
-    if f.len() < 5 || !is_uuid(f[0]) || f[1].is_empty() || f[1].len() >= MAX_MASK_LEN {
+    if f.len() >= 5 && is_uuid(f[0]) && f[1].len() >= MAX_MASK_LEN {
+        logm!(
+            state,
+            L_INFO,
+            "[CFG] Ignoring an m| line with an over-long mask\n"
+        );
         return;
     }
+    if f.len() < 5 || !is_uuid(f[0]) || f[1].is_empty() {
+        return;
+    }
+    let (Some(last_used), Some(timestamp)) = (stamp_parse(f[3]), stamp_parse(f[4])) else {
+        return;
+    };
     state.mask_records.push(MaskRecord {
         uuid: f[0].to_string(),
         mask: field_codec::unescape(f[1]).into_owned(),
         is_active: f[2] == "add",
-        last_used: atoll(f[3]),
-        timestamp: atoll(f[4]),
+        last_used,
+        timestamp,
         act_pending: 0,
     });
 }
@@ -829,30 +935,76 @@ fn load_hub_line(state: &mut BotState, data: &str) {
     state.hubs.push(he);
 }
 
+/// The plaintext config under construction: allocated once at
+/// MAX_CONFIG_SIZE and never regrown, so no partial copy of the decrypted
+/// config (channel keys, the k|/kn| identity keys) is freed unwiped.  A
+/// write that would not fit sets `over` instead (serialize then refuses).
+struct CfgOut {
+    buf: Zeroizing<String>,
+    over: bool,
+}
+
+impl CfgOut {
+    fn push(&mut self, s: &str) {
+        if s.len() > self.buf.capacity() - self.buf.len() {
+            self.over = true;
+        } else {
+            self.buf.push_str(s);
+        }
+    }
+
+    /// Format straight into the buffer: no per-line temporary.
+    fn put(&mut self, a: std::fmt::Arguments<'_>) {
+        let _ = std::fmt::Write::write_fmt(self, a);
+    }
+}
+
+impl std::fmt::Write for CfgOut {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push(s);
+        Ok(())
+    }
+}
+
+/// A record that will not format: say which one (type + channel name or mask,
+/// never a key) before the save is refused (review RCC-1).  C `cfg_bad_record`.
+fn bad_record(state: &BotState, kind: &str, what: &str) {
+    logm!(
+        state,
+        L_INFO,
+        "[CFG] Error: cannot write the {kind}| record for {what} (too long); config NOT saved\n"
+    );
+}
+
 /// Serialize the state.  None if the result would exceed MAX_CONFIG_SIZE
 /// (a truncated write would silently drop records).
-fn serialize(state: &BotState) -> Option<Zeroizing<String>> {
-    let mut out = Zeroizing::new(String::with_capacity(4096));
-    let mut push = |s: &str| out.push_str(s);
+pub(crate) fn serialize(state: &BotState) -> Option<Zeroizing<String>> {
+    let mut w = CfgOut {
+        buf: Zeroizing::new(String::with_capacity(MAX_CONFIG_SIZE)),
+        over: false,
+    };
     // first, always: version_check reads line one
-    push(&format!(
+    w.put(format_args!(
         "cv|{CFG_PRODUCT}|{BOT_VERSION}|{CFG_MIN_READER}\n"
     ));
-    push(&format!("n|{}\n", field_codec::escape(&state.target_nick)));
+    w.put(format_args!(
+        "n|{}\n",
+        field_codec::escape(&state.target_nick)
+    ));
     for s in &state.local_servers {
-        push(&format!("s|{s}\n"));
+        w.put(format_args!("s|{s}\n"));
     }
     if state.pool_migrated {
-        push("P|1\n");
+        w.push("P|1\n");
     }
-    push(&crate::pool::format_lines(state)?);
+    w.push(&crate::pool::format_lines(state)?);
     for c in &state.chans {
         // A channel known only from its C| line (no c| yet) has no record of
         // its own to write.
         if c.timestamp == 0 && !c.is_managed {
             continue;
         }
-        push(&format!(
+        w.put(format_args!(
             "c|{}|{}|{}|{}\n",
             field_codec::escape(&c.name),
             c.ckey,
@@ -862,51 +1014,75 @@ fn serialize(state: &BotState) -> Option<Zeroizing<String>> {
     }
     // K|: what this bot saw on IRC, after every c| it needs at load.
     for c in state.chans.iter().filter(|c| c.is_managed && c.l_ts > 0) {
-        push(&channel::format_k(c));
+        w.push(&channel::format_k(c));
     }
     // modes.md records: per-channel settings, network defaults, bans.  Raw
     // settings text goes back out unchanged, unknown names included.
     for c in &state.chans {
-        push(&chancfg::format_c_line(c)?);
+        let Some(l) = chancfg::format_c_line(c) else {
+            bad_record(state, "C", &c.name);
+            return None;
+        };
+        w.push(&l);
     }
-    push(&chancfg::format_d_line(state)?);
+    let Some(dl) = chancfg::format_d_line(state) else {
+        bad_record(state, "D", "network defaults");
+        return None;
+    };
+    w.push(&dl);
     for b in &state.cfg_bans {
-        push(&chancfg::format_b_line(b)?);
+        let Some(l) = chancfg::format_b_line(b) else {
+            bad_record(state, "B", &b.mask);
+            return None;
+        };
+        w.push(&l);
     }
     for u in &state.user_records {
         let l = format_user_line(u);
         if l.len() >= CFG_USER_LINE_MAX {
+            bad_record(state, "a/o", &u.name);
             return None;
         }
-        push(&l);
+        w.push(&l);
     }
     for m in &state.mask_records {
-        push(&format_mask_line(m));
+        w.push(&format_mask_line(m));
     }
     // admin flags and oper channel bindings, after the users they name
     for r in &state.uflag_records {
-        push(&access::format_uflag(r));
+        let l = access::format_uflag(r);
+        if l.len() >= CFG_UF_LINE_MAX {
+            bad_record(state, "uf", &r.uuid);
+            return None;
+        }
+        w.push(&l);
     }
     for r in &state.uchan_records {
-        push(&access::format_uchan(r));
+        let l = access::format_uchan(r);
+        if l.len() >= CFG_UC_LINE_MAX {
+            bad_record(state, "uc", &r.chan);
+            return None;
+        }
+        w.push(&l);
     }
     for tb in &state.trusted_bots {
         let l = format_bot_line(tb);
         if l.len() >= CFG_BLINE_MAX {
+            bad_record(state, "b", &tb.mask);
             return None;
         }
-        push(&l);
+        w.push(&l);
     }
     if state.log.level != DEFAULT_LOG_LEVEL {
-        push(&format!("l|{}\n", state.log.level as i32));
+        w.put(format_args!("l|{}\n", state.log.level as i32));
     }
     if state.log.max_size != BOT_LOG_FILE_SIZE {
-        push(&format!("L|{}\n", state.log.max_size));
+        w.put(format_args!("L|{}\n", state.log.max_size));
     }
-    push(&format!("u|{}\n", state.user));
-    push(&format!("g|{}\n", state.gecos));
+    w.put(format_args!("u|{}\n", state.user));
+    w.put(format_args!("g|{}\n", state.gecos));
     if !state.vhost.is_empty() {
-        push(&format!("v|{}\n", state.vhost));
+        w.put(format_args!("v|{}\n", state.vhost));
     }
     // Per-hub pins: the 88-char public key when the bot was given it, else the
     // 44-char Ed25519 half (a line saved that way stays so until re-added).
@@ -916,54 +1092,63 @@ fn serialize(state: &BotState) -> Option<Zeroizing<String>> {
                 Some(p) => crypto::b64_encode(p),
                 None => crypto::b64_encode(&h.ed_pub),
             };
-            push(&format!("h|{}|{}\n", h.addr, key));
+            w.put(format_args!("h|{}|{}\n", h.addr, key));
         } else {
-            push(&format!("h|{}\n", h.addr));
+            w.put(format_args!("h|{}\n", h.addr));
         }
     }
-    if !state.hub_key.is_empty() {
-        let mut k = Zeroizing::new(String::from("k|"));
-        k.push_str(&state.hub_key);
-        k.push('\n');
-        push(&k);
+    if !state.hub_key.as_str().is_empty() {
+        w.push("k|");
+        w.push(state.hub_key.as_str());
+        w.push("\n");
+    }
+    if !state.hub_key_pending.as_str().is_empty() {
+        w.push("kn|");
+        w.push(state.hub_key_pending.as_str());
+        w.push("\n");
     }
     if !state.bot_uuid.is_empty() {
-        push(&format!("i|{}\n", state.bot_uuid));
+        w.put(format_args!("i|{}\n", state.bot_uuid));
     }
     // Written with a timestamp even when empty, so a clear survives restart.
     if !state.opt_flags.is_empty() || state.opt_flags_ts > 0 {
-        push(&format!("O|{}|{}\n", state.opt_flags, state.opt_flags_ts));
+        w.put(format_args!(
+            "O|{}|{}\n",
+            state.opt_flags, state.opt_flags_ts
+        ));
     }
     if state.admin_delta_pending {
-        push("D|1\n");
+        w.push("D|1\n");
     }
     if !state.net_id.is_empty() {
-        push(&format!(
+        w.put(format_args!(
             "W|{}|{}|{}\n",
             state.net_id,
             if state.net_sealed { 'S' } else { 'P' },
             state.net_id_ts
         ));
     }
-    (out.len() < MAX_CONFIG_SIZE).then_some(out)
+    (!w.over && w.buf.len() < MAX_CONFIG_SIZE).then_some(w.buf)
 }
 
 /// Serialize and encrypt to CONFIG_FILE through a 0600 temp file and a
 /// rename.  Does NOT push to the hub.
-fn write_file(state: &BotState, password: &str) {
+/// true when the file was written (a retired bot writes nothing: false).
+fn write_file(state: &BotState, password: &str) -> bool {
     if state.retired {
-        return; // wiped on the hub's order: stays gone
+        return false; // wiped on the hub's order: stays gone
     }
     if password.len() >= MAX_PASS {
-        return;
+        return false;
     }
     let Some(plaintext) = serialize(state) else {
         eprintln!("[CFG] Config exceeds {MAX_CONFIG_SIZE} bytes; NOT written (old config kept).");
-        return;
+        return false;
     };
     if plaintext.is_empty() {
-        let _ = fs::remove_file(CONFIG_FILE);
-        return;
+        // Never reached (the cv| line is always written); if a refactor ever
+        // lets it, keep the old file rather than delete it (CG-5).
+        return false;
     }
     let (salt, key) = match cfg_key_cached() {
         Some(sk) => sk,
@@ -971,7 +1156,7 @@ fn write_file(state: &BotState, password: &str) {
             let mut salt = [0u8; SALT_SIZE];
             if !crypto::random_bytes(&mut salt) {
                 eprintln!("[CFG] RNG/KDF failure; aborting config write.");
-                return;
+                return false;
             }
             let key = crypto::derive_config_key(password.as_bytes(), &salt, PBKDF2_ITERATIONS);
             cfg_key_keep(&salt, &key);
@@ -981,27 +1166,30 @@ fn write_file(state: &BotState, password: &str) {
     let mut iv = [0u8; GCM_IV_LEN];
     if !crypto::random_bytes(&mut iv) {
         eprintln!("[CFG] RNG/KDF failure; aborting config write.");
-        return;
+        return false;
     }
     let Some((ct, tag)) =
         crypto::gcm_encrypt_detached(key.as_ref(), &iv, &[], plaintext.as_bytes())
     else {
-        return;
+        return false;
     };
     drop(plaintext);
 
     let temp_file = format!("{CONFIG_FILE}.tmp");
+    // A leftover or planted tmp must neither keep its own mode nor be followed:
+    // unlink it (never follows) and create it fresh, 0600 (review CG-4).
+    let _ = fs::remove_file(&temp_file);
     let mut f = match OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .mode(0o600)
         .open(&temp_file)
     {
         Ok(f) => f,
         Err(e) => {
             eprintln!("[CFG] Failed to open {temp_file} for writing: {e}");
-            return;
+            return false;
         }
     };
     let ok = f.write_all(&salt).is_ok()
@@ -1014,15 +1202,16 @@ fn write_file(state: &BotState, password: &str) {
     if !ok {
         eprintln!("[CFG] Failed to write config, keeping old config intact");
         let _ = fs::remove_file(&temp_file);
-        return;
+        return false;
     }
     if let Err(e) = fs::rename(&temp_file, CONFIG_FILE) {
         eprintln!("[CFG] Failed to rename {temp_file} to {CONFIG_FILE}: {e}");
         let _ = fs::remove_file(&temp_file);
-        return;
+        return false;
     }
     crypto::fsync_parent(CONFIG_FILE);
     CONFIG_SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
 }
 
 /// How many writes have reached the disk.  A write that fails keeps the old file
@@ -1033,35 +1222,83 @@ pub fn saves() -> u64 {
 }
 
 /// config_write(): save, then push to the hub when authenticated.
-pub fn write(state: &mut BotState, password: &str) {
-    write_file(state, password);
+pub fn write(state: &mut BotState, password: &str) -> bool {
+    let ok = write_file(state, password);
     if !state.hubs.is_empty() && state.hub_authenticated {
         hub_client::push_config(state);
     }
-}
-
-/// config_write_local(): save only -- for data received FROM the hub, which
-/// must not be echoed back.
-pub fn write_local(state: &BotState, password: &str) {
-    write_file(state, password);
+    ok
 }
 
 /// The kept password in place, no copy (2.5.6): the file write borrows it,
 /// then the hub push (what `write` adds) runs with `&mut`.
-pub fn write_with_state_pass(state: &mut BotState) {
-    write_file(state, state.startup_pass());
+pub fn write_with_state_pass(state: &mut BotState) -> bool {
+    let ok = write_file(state, state.startup_pass());
     if !state.hubs.is_empty() && state.hub_authenticated {
         hub_client::push_config(state);
     }
+    ok
 }
 
 pub fn write_local_with_state_pass(state: &BotState) {
-    write_file(state, state.startup_pass());
+    let _ = write_file(state, state.startup_pass());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RCC-1 / D1: a record that fits raw but not once escaped is refused at
+    /// apply, a local writer refuses it before storing, and serialize stays
+    /// usable.
+    #[test]
+    fn escaped_too_long_records_refused() {
+        let mut st = BotState::for_test();
+        let name = format!("#{}", "%2525".repeat(21)); // wire form of "#" + 21 x "%25"
+        let modes = format!("+{}", "n".repeat(63));
+        let rec = |s: usize| format!("{name}|{modes}|x={}|add|1234567890", "y".repeat(s - 2));
+        assert_eq!(rec(480).len(), C_LINE_MAX - 2);
+        // data.len() == C_LINE_MAX - 1: used to be stored, never formattable
+        let big = rec(481);
+        assert_eq!(big.len(), C_LINE_MAX - 1);
+        assert!(!chancfg::apply_c_line(&mut st, &big));
+        assert!(st.chans.is_empty() && serialize(&st).is_some());
+        // a ban whose escaped form cannot format is refused before it is stored
+        let chan = format!("#{}", "%25".repeat(21));
+        let mask = format!("n!u@{}", "%25".repeat(38));
+        let setter = "s".repeat(60);
+        let reason = "r".repeat(120);
+        assert!(!chancfg::local_ban(
+            &mut st, &chan, &mask, 0, "", &setter, &reason, false
+        ));
+        assert!(st.cfg_bans.is_empty());
+        assert!(serialize(&st).is_some());
+    }
+
+    /// RCG-4: a channel name whose escaped form is over the field cap is not
+    /// added.
+    #[test]
+    fn channel_add_checks_escaped_name() {
+        let mut st = BotState::for_test();
+        // 64 raw bytes, 106 escaped
+        assert!(channel::add(&mut st, &format!("#{}", "%25".repeat(21))).is_none());
+        assert!(channel::add(&mut st, "#ok").is_some());
+        assert!(serialize(&st).is_some());
+    }
+
+    /// CM-4: a pending rekey key is written as kn| after k|.
+    #[test]
+    fn kn_line_written_after_k() {
+        let mut st = BotState::for_test();
+        st.hub_key.set_str(&"K".repeat(88));
+        let text = serialize(&st).unwrap();
+        assert!(!text.contains("kn|"));
+        st.hub_key_pending.set_str(&"N".repeat(88));
+        let text = serialize(&st).unwrap();
+        let k = text.find("\nk|").unwrap();
+        let kn = text.find(&format!("\nkn|{}\n", "N".repeat(88))).unwrap();
+        assert!(kn > k);
+    }
 
     #[test]
     fn user_line_codec() {
@@ -1082,16 +1319,49 @@ mod tests {
     fn bot_line_shapes() {
         // only mask|uuid|pubkey|ts: the bare and three-field shapes are gone
         assert!(parse_bot_line("n!u@h").is_none());
-        assert!(parse_bot_line("n!u@h|uuid|42").is_none());
-        let tb = parse_bot_line("n!u@h|uuid||42").unwrap();
+        assert!(parse_bot_line("n!u@h|11111111-2222-3333-4444-555555555555|42").is_none());
+        let tb = parse_bot_line("n!u@h|11111111-2222-3333-4444-555555555555||42").unwrap();
         assert!(!tb.has_pub && tb.ts == 42);
         let (_, p) = crypto::generate_combined_keypair().unwrap();
-        let tb = parse_bot_line(&format!("n!u@h|uuid|{}|7", crypto::b64_encode(&p))).unwrap();
+        let tb = parse_bot_line(&format!(
+            "n!u@h|11111111-2222-3333-4444-555555555555|{}|7",
+            crypto::b64_encode(&p)
+        ))
+        .unwrap();
         assert!(tb.has_pub && tb.ts == 7);
         assert_eq!(
             format_bot_line(&tb),
-            format!("b|n!u@h|uuid|{}|7\n", crypto::b64_encode(&p))
+            format!(
+                "b|n!u@h|11111111-2222-3333-4444-555555555555|{}|7\n",
+                crypto::b64_encode(&p)
+            )
         );
+        // strict stamps, uuid shape, and a bad key refuses the line (CG-6, CG-7)
+        assert!(parse_bot_line("n!u@h|uuid||42").is_none());
+        assert!(parse_bot_line("n!u@h||").is_none());
+        assert!(parse_bot_line("n!u@h|11111111-2222-3333-4444-555555555555||-1").is_none());
+        assert!(parse_bot_line("n!u@h|11111111-2222-3333-4444-555555555555||4x").is_none());
+        assert!(parse_bot_line("n!u@h|11111111-2222-3333-4444-555555555555|bad|4").is_none());
+        assert!(parse_bot_line("n!u@h|||4").is_some());
+    }
+
+    #[test]
+    fn stamps_are_strict() {
+        assert_eq!(stamp_parse("0"), Some(0));
+        assert_eq!(stamp_parse("123\r\n"), Some(123));
+        assert_eq!(
+            stamp_parse("999999999999999999"),
+            Some(999_999_999_999_999_999)
+        );
+        assert_eq!(stamp_parse("1000000000000000000"), None);
+        for bad in ["", "-1", "+1", " 1", "1 ", "1x", "\n"] {
+            assert_eq!(stamp_parse(bad), None, "{bad:?}");
+        }
+        assert!(parse_user_line("11111111-2222-3333-4444-555555555555|n||add|-1|5|").is_none());
+        assert!(parse_user_line("11111111-2222-3333-4444-555555555555|n||add|1|5|").is_some());
+        assert!(parse_opt_line_strict("h-x").is_none());
+        assert_eq!(parse_opt_line_strict("h-x|3"), Some(("hx".into(), 3)));
+        assert_eq!(parse_opt_line_strict("|12"), Some((String::new(), 12)));
     }
 
     #[test]

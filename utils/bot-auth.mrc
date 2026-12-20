@@ -1,5 +1,6 @@
 ; bot-auth.mrc — mIRC client for ircbot's key-based admin/oper protocol
-;                (~A2A auth request, ~A2K lockbox, ~A2 sealed command).
+;                (~A2A auth request, ~A2K lockbox, ~A2S sealed command,
+;                ~A2R sealed replies).
 ;
 ; mIRC cannot do Curve25519 / AES-GCM itself, so every crypto step runs in
 ; bot-auth.exe (utils/bot_auth.rs; build it with cargo, see utils/README.txt).
@@ -15,6 +16,7 @@
 ;   /set %bot_auth_pinfile C:\path\to\bot_pins.txt      ; optional
 ;   /set %bot_auth_tmpdir  C:\path\to\a\private\tempdir ; optional, default $sysdir(temp)
 ;   /set %bot_auth_passwd_expire 1h                     ; optional, see below
+;   /set %bot_auth_sealed_marker <text>                 ; optional, default a lock
 ; Keep the .private.b64 readable only by you (file Properties > Security).
 ;
 ; Passphrase-protected keys (keygen asks for one; irchub/docs/console.md §9):
@@ -34,6 +36,13 @@
 ;   /botlock                                      forget the unlocked key now
 ; On first contact the bot's key fingerprint is echoed; compare it once with
 ; the bot's 'status' output or the hub console's 'bot list'.
+;
+; Sealed replies, always (bots refuse the plain-reply ~A2 since 2.5.7): each
+; command goes out as ~A2S and its reply key is written by bot-auth.exe to a
+; file in the temp dir (kept 10 minutes, at most 8 per bot; removed on unload
+; and exit).  The bot's ~A2R lines are collected for 2 seconds, opened with
+; bot-auth.exe reply and shown behind the marker.  A marked line provably
+; came from the bot; an unmarked "reply" did not go through this protection.
 ;
 ; DCC chat: /botcmd <bot> dcc makes the bot offer a passive DCC chat; accept
 ; it.  mIRC then listens (open its DCC port range in your firewall; set its
@@ -237,27 +246,28 @@ alias -l ba.openpoll {
   if ($isfile(%out)) .remove %out
 }
 
-; ---- step 3: ~A2 sealed command ------------------------------------------
+; ---- step 3: ~A2S sealed command -----------------------------------------
 alias -l ba.send {
   ; $1 = bot, $2 = bot pubkey, $3- = command.  It goes down the bot's DCC chat
   ; when one is open (sealed for the nick that asked for the chat), else by
   ; PRIVMSG.
-  var %in = $ba.tmp(in), %out = $ba.tmp(cmd), %k = $ba.key($1), %via = irc, %as = $me
+  var %in = $ba.tmp(in), %out = $ba.tmp(cmd), %rk = $ba.tmp(rk), %k = $ba.key($1), %via = irc, %as = $me
   if ($chat($1).status == active) {
     var %via = dcc
     if ($hget(botauth, $+(dnick., %k)) != $null) var %as = $v1
   }
   elseif ($3 == dcc) hadd -m botauth $+(dnick., %k) $me
   write -c $ba.q(%in) $3-
-  .run -nh cmd /c $ba.q($ba.q(%bot_auth_exe) cmd $ba.q(%bot_auth_keyfile) $1 %as $2 < $ba.q(%in) > $ba.q(%out) 2>&1)
-  .timer 1 1 ba.sendpoll $1 %in %out 1 %via
+  .run -nh cmd /c $ba.q($ba.q(%bot_auth_exe) cmd $ba.q(%bot_auth_keyfile) $1 %as $2 --sealed $ba.q(%rk) < $ba.q(%in) > $ba.q(%out) 2>&1)
+  .timer 1 1 ba.sendpoll $1 %in %out 1 %via %as %rk
 }
 
 alias -l ba.sendpoll {
-  var %bot = $1, %in = $2, %out = $3, %try = $4, %via = $5
+  var %bot = $1, %in = $2, %out = $3, %try = $4, %via = $5, %as = $6, %rk = $7-
   var %line = $iif($isfile(%out), $read(%out, n, 1))
-  if ($gettok(%line, 1, 32) == ~A2) {
+  if ($gettok(%line, 1, 32) == ~A2S) {
     .remove %in | .remove %out
+    ba.rkadd $+(rks., $ba.key(%bot), ., $lower(%as)) %rk
     if (%via == dcc) .msg = $+ %bot %line
     else .quote PRIVMSG %bot : $+ %line
     ; passwd_expire 0: lock again 5 s after the last waiting command went out
@@ -267,17 +277,126 @@ alias -l ba.sendpoll {
   if ($ba.islocked(%line)) {
     var %cmd = $read(%in, n, 1)
     .remove %in | .remove %out
+    if ($isfile(%rk)) .remove %rk
     ba.retry cmd %bot %cmd
     return
   }
-  if ((%line == $null) && (%try < 10)) { .timer 1 1 ba.sendpoll %bot %in %out $calc(%try + 1) %via | return }
+  if ((%line == $null) && (%try < 10)) { .timer 1 1 ba.sendpoll %bot %in %out $calc(%try + 1) %via %as %rk | return }
   echo -a bot_auth: bot-auth.exe refused the command: %line
   if ($isfile(%in)) .remove %in
   if ($isfile(%out)) .remove %out
+  if ($isfile(%rk)) .remove %rk
 }
 
+; ---- step 4: the bot's ~A2R sealed replies --------------------------------
+; Reply keys: "rks.<net>.<bot>.<nick sealed as>" holds that pair's key files,
+; oldest first ($chr(1)-separated), at most 8; each goes after 600 s.
+alias -l ba.rkadd {
+  ; $1 = the list's name, $2- = a new reply key file
+  var %l = $hget(botauth, $1), %p = $2-
+  if ($numtok(%l, 1) >= 8) {
+    var %old = $gettok(%l, 1, 1)
+    if ($isfile(%old)) .remove %old
+    var %l = $deltok(%l, 1, 1)
+  }
+  hadd -m botauth $1 $addtok(%l, %p, 1)
+  .timer 1 600 ba.rkdrop $1 %p
+}
+alias -l ba.rkdrop {
+  var %l = $hget(botauth, $1), %p = $2-
+  if ($isfile(%p)) .remove %p
+  var %n = $findtok(%l, %p, 1, 1)
+  if (%n) {
+    var %l = $deltok(%l, %n, 1)
+    if (%l == $null) hdel botauth $1
+    else hadd -m botauth $1 %l
+  }
+}
+alias -l ba.rkpurge {
+  var %n = $hfind(botauth, rks.*, 0, w)
+  while (%n > 0) {
+    var %item = $hfind(botauth, rks.*, %n, w), %l = $hget(botauth, %item), %i = 1
+    while (%i <= $numtok(%l, 1)) {
+      var %p = $gettok(%l, %i, 1)
+      if ($isfile(%p)) .remove %p
+      inc %i
+    }
+    hdel botauth %item
+    dec %n
+  }
+}
+
+; One ~A2R line from a bot.  Only while a command of ours to it has a live
+; reply key; the lines of one burst are opened together.
+alias -l ba.rcv {
+  ; $1 = bot, $2 = irc|dcc, $3- = the line
+  var %k = $ba.key($1), %as = $me
+  if (($2 == dcc) && ($hget(botauth, $+(dnick., %k)) != $null)) var %as = $v1
+  var %rk = $+(rks., %k, ., $lower(%as))
+  if ($hget(botauth, %rk) == $null) return
+  var %job = $hget(botauth, $+(rjob., %rk))
+  if (%job == $null) {
+    var %job = $+($ticks, $rand(1,999999))
+    hadd -m botauth $+(rjob., %rk) %job
+    hadd -m botauth $+(job., %job, .buf) $ba.tmp(rep)
+    hadd -m botauth $+(job., %job, .bot) $1
+    hadd -m botauth $+(job., %job, .via) $2
+    hadd -m botauth $+(job., %job, .as) %as
+    hadd -m botauth $+(job., %job, .rk) %rk
+  }
+  write $ba.q($hget(botauth, $+(job., %job, .buf))) $3-
+  $+(.timerbarep, %job) 1 2 ba.rflush %job
+}
+alias -l ba.rflush {
+  var %j = $+(job., $1), %rk = $hget(botauth, $+(%j, .rk))
+  hdel botauth $+(rjob., %rk)
+  var %l = $hget(botauth, %rk), %buf = $hget(botauth, $+(%j, .buf))
+  if ((%l == $null) || (!$isfile(%buf))) { ba.rjobend $1 | return }
+  ; the newest key first: it is the likeliest
+  var %first = $ba.q($gettok(%l, -1, 1)), %rest, %i = $calc($numtok(%l, 1) - 1)
+  while (%i >= 1) { var %rest = %rest $ba.q($gettok(%l, %i, 1)) | dec %i }
+  var %out = $ba.tmp(ropen), %done = $ba.tmp(rdone)
+  hadd -m botauth $+(%j, .out) %out
+  hadd -m botauth $+(%j, .done) %done
+  .run -nh cmd /c $ba.q($ba.q(%bot_auth_exe) reply %first $hget(botauth, $+(%j, .bot)) $hget(botauth, $+(%j, .as)) %rest < $ba.q(%buf) > $ba.q(%out) 2>&1 & echo done> $ba.q(%done))
+  .timer 1 1 ba.rpoll $1 1
+}
+alias -l ba.rpoll {
+  var %j = $+(job., $1), %try = $2
+  if ((!$isfile($hget(botauth, $+(%j, .done)))) && (%try < 15)) { .timer 1 1 ba.rpoll $1 $calc(%try + 1) | return }
+  var %bot = $hget(botauth, $+(%j, .bot)), %out = $hget(botauth, $+(%j, .out))
+  var %win = $iif($hget(botauth, $+(%j, .via)) == dcc, = $+ %bot, $iif($query(%bot), %bot, -a))
+  var %mark = $iif(%bot_auth_sealed_marker != $null, %bot_auth_sealed_marker, $chr(128274))
+  var %n = $iif($isfile(%out), $lines(%out), 0), %i = 1
+  while (%i <= %n) {
+    ; n: the text is shown, never evaluated
+    var %t = $read(%out, n, %i)
+    if ($gettok(%t, 1, 32) == bot-auth:) echo %win bot_auth: $gettok(%t, 2-, 32)
+    elseif (%t != $null) echo %win < $+ %bot $+ > %mark %t
+    inc %i
+  }
+  if (%try >= 15) echo -a bot_auth: the replies from %bot could not be opened in time
+  ba.rjobend $1
+}
+alias -l ba.rjobend {
+  var %j = $+(job., $1)
+  var %f = $hget(botauth, $+(%j, .buf))
+  if ($isfile(%f)) .remove %f
+  var %f = $hget(botauth, $+(%j, .out))
+  if ($isfile(%f)) .remove %f
+  var %f = $hget(botauth, $+(%j, .done))
+  if ($isfile(%f)) .remove %f
+  hdel -w botauth $+(%j, .*)
+}
+
+on ^*:TEXT:~A2R *:?: { haltdef | ba.rcv $nick irc $1- }
+on ^*:NOTICE:~A2R *:?: { haltdef | ba.rcv $nick irc $1- }
+on ^*:CHAT:~A2R *: { haltdef | ba.rcv $nick dcc $1- }
+on *:UNLOAD: ba.rkpurge
+on *:EXIT: ba.rkpurge
+
 on *:LOAD: {
-  echo -a -- bot-auth.mrc (v5.2, key-based, uses bot-auth.exe) loaded --
+  echo -a -- bot-auth.mrc (v6.0, key-based, sealed replies, uses bot-auth.exe) loaded --
   echo -a Required: /set % $+ bot_auth_exe C:\path\to\bot-auth.exe
   echo -a           /set % $+ bot_auth_keyfile C:\path\to\NAME.private.b64
   echo -a Optional: /set % $+ bot_auth_pinfile C:\path\to\bot_pins.txt

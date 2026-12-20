@@ -9,7 +9,7 @@ signs a "~A2A <sig> <ts>:<nonce>" request with your Ed25519 key; the bot
 replies with a NOTICE "~A2K <b64>" carrying its own public key, sealed
 (X25519 ECDH + HKDF-SHA256 + AES-256-GCM) to your X25519 key and bound to
 that request's ts:nonce.  Once that lockbox is opened and cached, every admin
-command travels as a fresh "~A2 <b64>" PRIVMSG: a per-command X25519
+command travels as a fresh "~A2S <b64>" PRIVMSG: a per-command X25519
 ephemeral key is mixed with your static key so the bot can both decrypt and
 authenticate the sender.  ~A2K notices are protocol traffic and are always
 hidden from the chat window.
@@ -52,12 +52,11 @@ then the script asks again:
 Three wrong passphrases in a row lock the prompt for 30 s.  Changing keyfile
 or passwd_expire locks the key.
 
-Sealed replies (on by default): commands go out as "~A2S <b64>", which asks
-the bot to seal its answers too ("~A2R <b64>", only this command's sender can
-open them).  They are shown in place, decrypted, behind a lock marker:
+Sealed replies, always: commands go out as "~A2S <b64>", which has the bot
+seal its answers too ("~A2R <b64>", only this command's sender can open
+them).  Bots refuse the plain-reply ~A2 frame since 2.5.7.  Replies are
+shown in place, decrypted, behind a lock marker:
     /BOTCMD marker <text|off>    (default U+1F512)
-    /BOTCMD sealed off           (plain ~A2 / plaintext replies, for bots
-                                  older than ~A2S)
 A marked line provably came from the bot; an unmarked "reply" did not go
 through this protection.
 
@@ -114,8 +113,8 @@ if not CRYPTO_OK and not (isinstance(CRYPTO_ERR, ModuleNotFoundError)
                    "python3 -c 'import cryptography; print(cryptography.__file__)'")
 
 __module_name__ = "ircbot_hexchat_auth"
-__module_version__ = "6.2.0"
-__module_description__ = "Sends ~A2 admin commands to ircbot (Curve25519 + AES-256-GCM, passwordless)"
+__module_version__ = "6.3.0"
+__module_description__ = "Sends sealed ~A2S admin commands to ircbot (Curve25519 + AES-256-GCM, passwordless)"
 
 AUTH_TIMEOUT = 60     # seconds a pending ~A2A stays valid
 MAX_QUEUE = 5         # queued commands per bot while authenticating
@@ -323,13 +322,14 @@ def open_lockbox(key, botnick, mynick, tsn, b64):
     return pt
 
 
-def _seal_command(key, bot_pub64, botnick, mynick, command, sealed):
-    """(line, reply_key): a ~A2S frame and its reply key when `sealed`, else a
-    ~A2 frame and None.  Raises ValueError if the command must be refused
-    (control byte, or the finished line would exceed the 400-char budget)."""
+def _seal_command(key, bot_pub64, botnick, mynick, command):
+    """(line, reply_key): a ~A2S frame and its reply key (bots refuse the
+    plain-reply ~A2 frame since 2.5.7).  Raises ValueError if the command must
+    be refused (control byte, or the finished line would exceed the 400-char
+    budget)."""
     if any(b < 0x20 or b == 0x7F for b in command.encode("utf-8")):
         raise ValueError("command contains a control character")
-    label = b"ircbot-A2S-v1" if sealed else b"ircbot-A2-v1"
+    label = b"ircbot-A2S-v1"
 
     nonce = os.urandom(8).hex()
     pt = ("%d:%s:%s" % (int(time.time()), nonce, command)).encode("utf-8")
@@ -348,7 +348,7 @@ def _seal_command(key, bot_pub64, botnick, mynick, command, sealed):
         return HKDF(algorithm=hashes.SHA256(), length=32, salt=eph_pub,
                     info=lbl + key.x_pub + bot_x_pub).derive(dh1 + dh2)
     km = kdf(label)
-    rk = kdf(b"ircbot-A2R-v1") if sealed else None
+    rk = kdf(b"ircbot-A2R-v1")
 
     iv = os.urandom(12)
     aad = (label + b"\0" + _lc(botnick).encode("utf-8") + b"\0" +
@@ -356,25 +356,17 @@ def _seal_command(key, bot_pub64, botnick, mynick, command, sealed):
     ct_tag = AESGCM(km).encrypt(iv, pt, aad)
 
     frame = eph_pub + iv + ct_tag
-    line = ("~A2S " if sealed else "~A2 ") + base64.b64encode(frame).decode("ascii")
+    line = "~A2S " + base64.b64encode(frame).decode("ascii")
     if len(line) > 400:
         raise ValueError("command is too long (%d > 400 chars on the wire)" % len(line))
     return line, rk
 
 
-def build_command(key, bot_pub64, botnick, mynick, command):
-    """Build one ~A2 sealed command.  `bot_pub64` is the bot's raw 64-byte
-    combined public key (as returned by open_lockbox).  Returns the line to
-    send.  Raises ValueError if the command must be refused (control byte,
-    or the finished line would exceed the 400-char budget)."""
-    return _seal_command(key, bot_pub64, botnick, mynick, command, False)[0]
-
-
 def build_sealed_command(key, bot_pub64, botnick, mynick, command):
-    """Build one ~A2S command: like ~A2, but the bot seals its replies to it
-    (~A2R).  Returns (line, reply_key), the key being HKDF(same ikm, eph_pub,
-    "ircbot-A2R-v1" || my_x || bot_x).  Raises ValueError like build_command."""
-    return _seal_command(key, bot_pub64, botnick, mynick, command, True)
+    """Build one ~A2S command: the bot seals its replies to it (~A2R).  Returns (line, reply_key), the key being HKDF(same ikm, eph_pub,
+    "ircbot-A2R-v1" || my_x || bot_x).  Raises ValueError if the command must
+    be refused (control byte, or the finished line would exceed 400 chars)."""
+    return _seal_command(key, bot_pub64, botnick, mynick, command)
 
 
 def open_reply(reply_key, botnick, mynick, b64):
@@ -458,10 +450,6 @@ DCC_ACTIVE = 1            # get_list("dcc") status: active
 REPLY_KEY_TTL = 600       # seconds a ~A2S reply key lives after its last use
 MAX_REPLY_KEYS = 8        # reply keys kept per bot
 DEFAULT_MARKER = "\U0001F512"
-
-
-def _sealed_on():
-    return (hexchat.get_pluginpref("bot_auth_sealed_replies") or "on") != "off"
 
 
 def _marked(text):
@@ -713,14 +701,13 @@ def _dcc_chat_open(bot_nick):
 def _send_command(network, bot_nick, mynick, key, bot_pub64, command_line):
     """A command goes down the bot's DCC chat when one is open, else by
     PRIVMSG.  On the chat the bot takes the sender nick to be the one that
-    asked for it.  Sealed replies on (the default): a ~A2S frame, and its
-    reply key is kept to open the answers.  True once sent."""
+    asked for it.  A ~A2S frame, and its reply key is kept to open the
+    answers.  True once sent."""
     ck = (network, _lc(bot_nick))
     dcc = _dcc_chat_open(bot_nick)
     as_nick = _DCC_NICK.get(ck, mynick) if dcc else mynick
     try:
-        line, rk = _seal_command(key, bot_pub64, bot_nick, as_nick, command_line,
-                                 _sealed_on())
+        line, rk = _seal_command(key, bot_pub64, bot_nick, as_nick, command_line)
     except ValueError as exc:
         hexchat.prnt("bot_auth: %s" % exc)
         return False
@@ -812,16 +799,6 @@ def cb_botcmd(word, word_eol, userdata):
         hexchat.prnt("bot_auth: passwd_expire %s" % val)
         _cancel_capture("passwd_expire changed: passphrase prompt cancelled")
         _lock("passwd_expire changed: key locked.")
-        return hexchat.EAT_ALL
-
-    if word[1].lower() == "sealed":
-        val = word[2].lower() if len(word) > 2 else ""
-        if val not in ("on", "off"):
-            hexchat.prnt("Usage: /BOTCMD sealed <on|off>   (now %s)"
-                         % ("on" if _sealed_on() else "off"))
-            return hexchat.EAT_ALL
-        hexchat.set_pluginpref("bot_auth_sealed_replies", val)
-        hexchat.prnt("bot_auth: sealed replies %s" % val)
         return hexchat.EAT_ALL
 
     if word[1].lower() == "marker":
@@ -1092,7 +1069,7 @@ def cb_timer(userdata):
 hexchat.hook_command("BOTCMD", cb_botcmd,
                      help="/BOTCMD <bot_nick> <command> [args...]  |  "
                           "/BOTCMD keyfile <path>  |  /BOTCMD pinfile <path|off>  |  "
-                          "/BOTCMD sealed <on|off>  |  /BOTCMD marker <text|off>  |  "
+                          "/BOTCMD marker <text|off>  |  "
                           "/BOTCMD passwd_expire <0|30m|1h|6h|1d|secs|never>")
 hexchat.hook_command("BOTAUTH", cb_botauth,
                      help="/BOTAUTH <bot_nick> - drop the cached key and re-authenticate")
@@ -1112,7 +1089,7 @@ hexchat.hook_print("DCC Chat Text", cb_dcc_text)
 hexchat.hook_command("", cb_say)
 hexchat.hook_timer(5000, cb_timer)
 
-hexchat.prnt("%s %s loaded (~A2 / key-based, passwordless)."
+hexchat.prnt("%s %s loaded (~A2S / key-based, sealed replies)."
              % (__module_name__, __module_version__))
 if not CRYPTO_OK:
     hexchat.prnt(CRYPTO_HINT)

@@ -418,6 +418,7 @@ pub fn handle_line(state: &mut BotState, line: &str) {
         "QUIT" => {
             if let Some(qnick) = prefix.and_then(|p| Tok::new(p).next("!")) {
                 chanenf::on_quit(state, qnick);
+                crate::dcc::note_quit(state, qnick);
             }
         }
         "NICK" => {
@@ -485,7 +486,6 @@ fn on_nick_refused(state: &mut BotState, command: &str, params: &str) {
     if refused.is_some_and(|r| r.starts_with('#') || r.starts_with('&')) {
         return;
     }
-    state.nick_change_pending = false;
     // 432 is final for that nick on this server: stop re-sending it.
     if let Some(r) = refused
         && command == "432"
@@ -583,14 +583,19 @@ fn on_who_reply(state: &mut BotState, params: &str) {
     else {
         return;
     };
-    let is_op = modes.contains('@');
-    // PREFIX (005) names the halfop / voice symbols this server uses.
+    // PREFIX (005) names the op / halfop / voice symbols this server uses;
+    // '@' when it does not name an op (IP-3).
     let prefix_sym = |letter: char| {
         let is = &state.isup;
         is.prefix_modes
             .find(letter)
             .and_then(|i| is.prefix_syms.as_bytes().get(i).copied())
             .is_some_and(|sym| modes.as_bytes().contains(&sym))
+    };
+    let is_op = if state.isup.prefix_modes.contains('o') {
+        prefix_sym('o')
+    } else {
+        modes.contains('@')
     };
     let (is_halfop, is_voice) = (prefix_sym('h'), prefix_sym('v'));
     let is_me = irc_eq(nick, &state.current_nick);
@@ -600,9 +605,12 @@ fn on_who_reply(state: &mut BotState, params: &str) {
 
     // Self-mask capture first: the reply to `WHO <nick>` has "*" as channel.
     if is_me {
-        let self_mask = trunc_string(&format!("{nick}!{ident}@{host}"), MAX_MASK_LEN);
-        let pushed = update_own_hostmask(state, &self_mask);
-        channel::join_gate_own_mask(state, &self_mask, pushed);
+        // a cut mask is worse than none: never stored or pushed (review IP-1)
+        let self_mask = format!("{nick}!{ident}@{host}");
+        if self_mask.len() < MAX_MASK_LEN {
+            let pushed = update_own_hostmask(state, &self_mask);
+            channel::join_gate_own_mask(state, &self_mask, pushed);
+        }
     }
     let Some(ci) = channel::find(state, chan_name) else {
         return;
@@ -665,24 +673,6 @@ fn on_end_of_who(state: &mut BotState, params: &str) {
         return;
     }
 
-    logm!(
-        state,
-        L_DEBUG,
-        "[OP-REQ] trusted_bot_count={}\n",
-        state.trusted_bots.len()
-    );
-    for (i, tb) in state.trusted_bots.iter().enumerate() {
-        logm!(
-            state,
-            L_DEBUG,
-            "[OP-REQ] trusted_bots[{}]: {} {}{}\n",
-            i,
-            crate::auth::who(state, 'b', &tb.uuid),
-            tb.mask,
-            if tb.has_pub { "" } else { " (no key)" }
-        );
-    }
-
     let now = now();
     let c = &state.chans[ci];
     if c.op_request_pending && now - c.last_op_request_time < 60 {
@@ -709,26 +699,32 @@ fn on_end_of_who(state: &mut BotState, params: &str) {
         return;
     }
 
+    // IP-4 (review 2026-12-13): only an op can help, so only the ops are
+    // looked up among the trusted bots (and logged): not every member, and
+    // not the whole trusted list, on every 315 while we wait for ops.
     logm!(
         state,
         L_DEBUG,
-        "[OP-REQ] Scanning {} roster entries for trusted ops\n",
-        roster_len
+        "[OP-REQ] Scanning {} roster entries for trusted ops ({} trusted bots)\n",
+        roster_len,
+        state.trusted_bots.len()
     );
     let mut helpers: Vec<RosterEntry> = Vec::new();
-    for (i, entry) in state.chans[ci].roster.iter().enumerate() {
+    for entry in state.chans[ci].roster.iter().filter(|e| e.is_op) {
         let trusted = auth::is_trusted_bot(state, &entry.hostmask);
         logm!(
             state,
             L_DEBUG,
-            "[OP-REQ] Roster[{}]: nick={} hostmask={} is_op={} is_trusted={}\n",
-            i,
+            "[OP-REQ] Op {} ({}): {}\n",
             entry.nick,
             entry.hostmask,
-            entry.is_op as i32,
-            trusted as i32
+            if trusted {
+                "a trusted bot"
+            } else {
+                "not a trusted bot"
+            }
         );
-        if entry.is_op && trusted {
+        if trusted {
             helpers.push(entry.clone());
         }
     }
@@ -892,12 +888,11 @@ fn on_notice(state: &mut BotState, prefix: &str, params: &str) {
     if dest.starts_with(['#', '&']) {
         chanflood::on_text(state, dest, nick, user, host, message);
     } else if irc_eq(dest, &state.current_nick) && !message.starts_with('\x01') {
-        // services (NickServ, ChanServ, ...) answer every command with a
-        // NOTICE: that is not a flood from a host (servers carry no '!')
-        let nb = nick.as_bytes();
-        let services = nb.len() >= 4 && nb[nb.len() - 4..].eq_ignore_ascii_case(b"Serv");
+        // IP-2: every client's NOTICE counts, a nick ending in "Serv" too:
+        // the bot uses no services, so ignoring one costs nothing (servers
+        // carry no '!' and never get here)
         let src_nuh = format!("{nick}!{user}@{host}");
-        if !services && src_nuh.len() < MAX_MASK_LEN {
+        if src_nuh.len() < MAX_MASK_LEN {
             botflood::msg(state, &src_nuh);
         }
     }
@@ -962,13 +957,36 @@ fn on_join(state: &mut BotState, prefix: &str, params: &str) {
     }
 }
 
+/// RIP-1: an overlong server-given nick is stored cut to MAX_MEMBER_NICK - 1
+/// bytes, so our own rename-back echo (old = the full nick) cannot equal it.
+/// It is ours when the stored nick is that cut form, the echo's old nick
+/// starts with it, and the new nick is the one we asked for (target_nick).
+fn overlong_echo_is_ours(state: &BotState, old: &str, new_nick: &str) -> bool {
+    let cut = state.overlong_nick.len();
+    cut == MAX_MEMBER_NICK - 1
+        && old.len() > cut
+        && old
+            .get(..cut)
+            .is_some_and(|h| irc_eq(h, &state.overlong_nick))
+        && irc_eq(new_nick, &state.target_nick)
+}
+
 fn on_nick(state: &mut BotState, prefix: &str, params: &str) {
     let old = Tok::new(prefix).next("!");
     let new_nick = params.strip_prefix(':').unwrap_or(params);
+    // "NICK new extra": the nick is one word (IP-5)
+    let new_nick = new_nick.split(' ').next().unwrap_or("");
     let Some(old) = old else { return };
     chanenf::on_nick(state, old, new_nick);
+    crate::dcc::note_nick(
+        state,
+        old,
+        new_nick,
+        prefix.split_once('!').map_or("", |(_, h)| h),
+    );
     let me = irc_eq(old, &state.current_nick)
-        || (!state.overlong_nick.is_empty() && irc_eq(old, &state.overlong_nick));
+        || (!state.overlong_nick.is_empty() && irc_eq(old, &state.overlong_nick))
+        || overlong_echo_is_ours(state, old, new_nick);
     if !me {
         return;
     }
@@ -986,7 +1004,6 @@ fn on_nick(state: &mut BotState, prefix: &str, params: &str) {
     }
     // Our mask changed in its nick half: ask, let the 352 supply it.
     request_own_hostmask(state);
-    state.nick_change_pending = false;
     if irc_eq(&state.current_nick, &state.target_nick) {
         state.nick_generation_attempt = 0;
     }

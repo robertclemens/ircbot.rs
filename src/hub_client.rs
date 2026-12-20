@@ -1,27 +1,31 @@
 //! The hub link (hub_client.c).
 //!
-//! Handshake (v2): the bot sends its UUID; the hub answers challenge(32) ||
-//! hub_eph_pub(32) || Ed25519 signature over "irchub-hub-auth-v2|" uuid "|"
-//! challenge eph_pub, verified against the hub's pinned key.  Session key =
-//! HKDF-SHA256(X25519(bot_x, hub_eph), salt = challenge,
-//! info = "irchub-bot-session-v1|" uuid); the bot proves itself with an
-//! Ed25519 signature over "irchub-bot-challenge-v1|" uuid "|" eph_pub
-//! challenge, and the hub ACKs with an encrypted 0x01.
+//! Handshake (v2): the bot sends its UUID and, 2.5.7 (HC-1), a fresh 32-byte
+//! nonce (uuid(36) || nonce(32)); the hub answers challenge(32) ||
+//! hub_eph_pub(32) || Ed25519 signature over "irchub-hub-auth-v3|" uuid "|"
+//! challenge eph_pub nonce, verified against the hub's pinned key.  Session
+//! key = HKDF-SHA256(X25519(bot_x, hub_eph), salt = challenge || nonce,
+//! info = "irchub-bot-session-v2|" uuid); the bot proves itself with an
+//! Ed25519 signature over "irchub-bot-challenge-v2|" uuid "|" eph_pub
+//! challenge nonce, and the hub ACKs with an encrypted 0x01.  The legacy
+//! frame (the bare uuid, for an unpinned 2.5.6 hub that dropped the v2 one)
+//! drops the nonce: "irchub-hub-auth-v2|", salt = challenge,
+//! "irchub-bot-session-v1|", "irchub-bot-challenge-v1|".
 //!
 //! Every frame after that: len(4, BE) || iv(12) || AES-GCM(cmd(1) ||
 //! payload_len(4, BE) || payload) || tag(16).
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::consts::*;
 use crate::crypto::{self, Key32};
 use crate::cstr::{
-    Conv, Fmt, atoi, atoll, has_uuid_dashes, irc_eq, now, sscanf, trunc_string, until_nul,
+    Fmt, atoi, atoll, has_uuid_dashes, irc_eq, now, sscanf, trunc_string, until_nul,
 };
 use crate::net::{self, ReadOutcome};
 use crate::state::{
-    BotState, BotTreeRow, ChanReq, ChanStatus, HubAuthState, MaskRecord, S_AUTHED, S_CONNECTED,
-    UchanRecord, UflagRecord, UserRecord, lww_accepts, opt_accepts,
+    BotState, BotTreeRow, ChanReq, ChanStatus, HubAuthMode, HubAuthState, MaskRecord, S_AUTHED,
+    S_CONNECTED, UchanRecord, UflagRecord, UserRecord, lww_accepts, lww_accepts_ckey, opt_accepts,
 };
 use crate::{
     access, bot_comms, chancfg, chanenf, chanlive, channel, config, field_codec, ircf, logm, pool,
@@ -97,7 +101,7 @@ pub fn bot_key_decode(state: &mut BotState) -> Option<(Key32, Key32)> {
     if !state.hub_key_raw.is_zero() {
         return Some(crypto::split_priv(state.hub_key_raw.get()));
     }
-    match crypto::b64_decode(&state.hub_key) {
+    match crypto::b64_decode(state.hub_key.as_str()) {
         Some(dec) if dec.len() == HUB_KEY_RAW_LEN => {
             let mut raw = Zeroizing::new([0u8; HUB_KEY_RAW_LEN]);
             raw.copy_from_slice(&dec);
@@ -119,7 +123,7 @@ pub fn bot_key_decode(state: &mut BotState) -> Option<(Key32, Key32)> {
 pub fn self_pub_refresh(state: &mut BotState) -> bool {
     state.self_pub_set = false;
     state.self_pub = [0; HUB_KEY_RAW_LEN];
-    if state.hub_key.is_empty() && state.hub_key_raw.is_zero() {
+    if state.hub_key.as_str().is_empty() && state.hub_key_raw.is_zero() {
         return false;
     }
     let Some((ed, x)) = bot_key_decode(state) else {
@@ -131,6 +135,264 @@ pub fn self_pub_refresh(state: &mut BotState) -> bool {
     state.self_pub = crypto::combined_pub_from_priv(&priv_key);
     state.self_pub_set = true;
     true
+}
+
+// ---- 2.5.7 rekey confirmation (review 2026-12-13 CM-4) --------------------
+// C hub_client.c rekey_*: a rekey on a 2.5.7 hub link keeps the new key
+// pending (kn|) until the hub's CMD_REKEY_ACK says it stores its public half;
+// only then does the bot sign with it.  A link lost before the answer is
+// settled at the next login: the current key first; if a hub refuses it, the
+// pending key once; if a hub takes the current key, the pending one is pushed
+// again (REKEY_PUSH_MAX in all), then withdrawn by pushing the current key
+// back.  Both keys are this bot's own; a hub accepts only the one it stores.
+
+/// The outcome of [`rekey_start`] (C REKEY_*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RekeyStart {
+    Sent,
+    Busy,
+    NoSave,
+    NoPush,
+}
+
+/// rekey_pub = base64 of the pending key's public half.
+pub fn rekey_pub_set(state: &mut BotState) -> bool {
+    let pub_key = crypto::combined_pub_from_priv(state.hub_key_pending_raw.get());
+    state.rekey_pub = crypto::b64_encode(&pub_key);
+    true
+}
+
+pub fn rekey_clear(state: &mut BotState) {
+    state.hub_key_pending.wipe();
+    state.hub_key_pending_raw.wipe();
+    state.rekey_pub.clear();
+    state.rekey_sent_at = 0;
+    state.rekey_pushes = 0;
+    state.rekey_use_pending = false;
+    state.rekey_pending_tried = false;
+}
+
+/// The admin who asked hears the outcome (nothing when IRC is down).
+fn rekey_tell(state: &mut BotState, msg: &str) {
+    if !state.rekey_nick.is_empty() && state.irc.is_some() {
+        let nick = state.rekey_nick.clone();
+        ircf!(state, "PRIVMSG {} :{}\r\n", nick, msg);
+    }
+}
+
+/// The hub stores the pending key: it becomes the bot's key.
+fn rekey_promote(state: &mut BotState, how: &str) {
+    state.hub_key_raw.set(state.hub_key_pending_raw.get());
+    state.hub_key.set_str(state.hub_key_pending.as_str()); // old text wiped first
+    rekey_clear(state);
+    self_pub_refresh(state);
+    let saved = config::write_with_state_pass(state);
+    logm!(
+        state,
+        L_INFO,
+        "[HUB] Rekey confirmed ({}): the new key is in use{}\n",
+        how,
+        if saved {
+            ""
+        } else {
+            "; WARNING: it could not be saved to the config file"
+        }
+    );
+    rekey_tell(
+        state,
+        if saved {
+            "Rekey confirmed by the hub: the new key is in use."
+        } else {
+            "Rekey confirmed by the hub, but the new key could NOT be saved to the config file; fix the disk problem."
+        },
+    );
+    state.rekey_nick.clear();
+}
+
+/// Push the pending key's public half under the current session.
+fn rekey_push(state: &mut BotState) -> bool {
+    let p = state.rekey_pub.clone();
+    if !push_delta(state, "pub", &p, now()) {
+        return false;
+    }
+    state.rekey_sent_at = now();
+    state.rekey_pushes += 1;
+    true
+}
+
+/// Give the pending key up: the current key goes back to the hub, then the
+/// pending key is wiped.
+fn rekey_withdraw(state: &mut BotState, why: &str) {
+    if state.self_pub_set && state.hub_authenticated {
+        let b64 = crypto::b64_encode(&state.self_pub);
+        push_delta(state, "pub", &b64, now());
+    }
+    rekey_clear(state);
+    config::write_with_state_pass(state);
+    logm!(
+        state,
+        L_INFO,
+        "[HUB] Rekey withdrawn ({}): the current key stays\n",
+        why
+    );
+    let msg = format!("Rekey NOT done ({why}); the current key stays. Run rekey again.");
+    rekey_tell(state, &msg);
+    state.rekey_nick.clear();
+}
+
+/// C hub_client_link_takes_rekey_ack: authenticated with the v2 hello.
+pub fn link_takes_rekey_ack(state: &BotState) -> bool {
+    state.hub_authenticated
+        && state
+            .hub_dial_idx
+            .filter(|&i| i < state.hubs.len() && i < MAX_HUBS)
+            .is_some_and(|i| state.hubs[i].auth_mode == HubAuthMode::V2)
+}
+
+/// C hub_client_rekey_start.
+pub fn rekey_start(state: &mut BotState, nick: &str) -> Option<RekeyStart> {
+    if !state.hub_key_pending.as_str().is_empty() {
+        return Some(RekeyStart::Busy);
+    }
+    let (priv_key, _pub) = crypto::generate_combined_keypair()?;
+    crate::state::key_b64_set(&mut state.hub_key_pending, &priv_key);
+    state.hub_key_pending_raw.set(&priv_key);
+    drop(priv_key);
+    // on disk before the hub can store it: a crash after the push still has
+    // the key the hub may hold
+    if !rekey_pub_set(state) || !config::write_with_state_pass(state) {
+        rekey_clear(state);
+        config::write_with_state_pass(state);
+        return Some(RekeyStart::NoSave);
+    }
+    state.rekey_nick = nick.to_string();
+    if !rekey_push(state) {
+        rekey_clear(state);
+        config::write_with_state_pass(state);
+        state.rekey_nick.clear();
+        return Some(RekeyStart::NoPush);
+    }
+    let hub = state.current_hub.clone();
+    logm!(
+        state,
+        L_INFO,
+        "[HUB] Rekey: new public key sent to hub {}; waiting for its confirmation\n",
+        hub
+    );
+    Some(RekeyStart::Sent)
+}
+
+/// CMD_REKEY_ACK "ok|<pub>" / "no|<pub>".
+fn rekey_ack(state: &mut BotState, payload: &str) {
+    let (ok, rest) = match payload.split_at_checked(3) {
+        Some(("ok|", r)) => (true, r),
+        Some(("no|", r)) => (false, r),
+        _ => (false, ""),
+    };
+    if rest.is_empty() || state.hub_key_pending.as_str().is_empty() || rest != state.rekey_pub {
+        logm!(
+            state,
+            L_DEBUG,
+            "[DEBUG] [HUB] Rekey answer for no pending key: ignored\n"
+        );
+        return;
+    }
+    if ok {
+        rekey_promote(state, "the hub stores it");
+    } else {
+        rekey_withdraw(
+            state,
+            "the hub refused the new key; config frozen by an upgrade run?",
+        );
+    }
+}
+
+/// The hub closed the link after our signature, before its ACK: it refused
+/// the key we signed with.
+fn rekey_login_refused(state: &mut BotState) {
+    if state.hub_key_pending.as_str().is_empty() {
+        return;
+    }
+    let ix = state
+        .hub_dial_idx
+        .filter(|&i| i < state.hubs.len() && i < MAX_HUBS);
+    let addr = ix.map_or_else(|| "?".to_string(), |i| state.hubs[i].addr.clone());
+    if state.rekey_use_pending {
+        state.rekey_use_pending = false;
+        state.rekey_pending_tried = true;
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Warning: hub {} refused the unconfirmed new key as well: back to the current key\n",
+            addr
+        );
+    } else if !state.rekey_pending_tried {
+        state.rekey_use_pending = true;
+        if let Some(i) = ix {
+            state.hub_tried &= !(1u32 << i);
+            state.hub_move_to = Some(i); // the same hub, next
+        }
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Hub {} refused our key while a rekey is unconfirmed: the next login to it tries the new key\n",
+            addr
+        );
+    }
+}
+
+/// Authenticated: settle a pending rekey.
+fn rekey_login_ok(state: &mut BotState) {
+    if state.hub_key_pending.as_str().is_empty() {
+        return;
+    }
+    if state.rekey_use_pending {
+        rekey_promote(state, "the hub took it at login");
+        return;
+    }
+    state.rekey_pending_tried = false;
+    if !link_takes_rekey_ack(state) {
+        return; // a 2.5.6 hub: wait for a 2.5.7 one
+    }
+    if state.rekey_pushes < REKEY_PUSH_MAX && rekey_push(state) {
+        let hub = state.current_hub.clone();
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Hub {} holds our current key: the unconfirmed new key is sent again\n",
+            hub
+        );
+        return;
+    }
+    rekey_withdraw(state, "no confirmation from the hub");
+}
+
+/// No answer within REKEY_ACK_WAIT: the link is dropped and the next login
+/// settles it.  True = dropped.
+fn rekey_ack_overdue(state: &mut BotState, now: i64) -> bool {
+    if state.rekey_sent_at == 0 || now - state.rekey_sent_at < REKEY_ACK_WAIT {
+        return false;
+    }
+    state.rekey_sent_at = 0;
+    let hub = state.current_hub.clone();
+    logm!(
+        state,
+        L_INFO,
+        "[HUB] Warning: hub {} did not answer the rekey in {} s: dropping the link to settle it at the next login\n",
+        hub,
+        REKEY_ACK_WAIT
+    );
+    disconnect(state);
+    true
+}
+
+/// The key the handshake signs and derives with: the pending one for the one
+/// login try after a refusal, else the bot's key.
+fn hub_auth_key_decode(state: &mut BotState) -> Option<(Key32, Key32)> {
+    if state.rekey_use_pending && !state.hub_key_pending.as_str().is_empty() {
+        return Some(crypto::split_priv(state.hub_key_pending_raw.get()));
+    }
+    bot_key_decode(state)
 }
 
 /// Queue raw bytes to the hub; false (after disconnecting) on a hard error.
@@ -277,37 +539,145 @@ pub fn send_activity_query(state: &mut BotState, payload: &str) -> bool {
     send_frame(state, CMD_ACTIVITY_QUERY, payload.as_bytes())
 }
 
-/// "irchub-bot-challenge-v1|" uuid "|" hub_eph_pub challenge, signed.
-fn sign_challenge(state: &mut BotState, challenge: &[u8], hub_eph_pub: &[u8]) -> Option<[u8; 64]> {
-    let (ed, _x) = bot_key_decode(state)?;
-    let mut msg = Zeroizing::new(Vec::new());
-    msg.extend_from_slice(b"irchub-bot-challenge-v1|");
-    msg.extend_from_slice(state.bot_uuid.as_bytes());
+/// The transcript the bot signs (C ed25519_sign_challenge):
+/// v1 (legacy, nonce None): "irchub-bot-challenge-v1|" uuid "|" eph(32)
+/// challenge(32); v2 (2.5.7, HC-1): "irchub-bot-challenge-v2|" uuid "|"
+/// eph(32) challenge(32) nonce(32).
+pub fn bot_challenge_transcript(
+    uuid: &str,
+    hub_eph_pub: &[u8],
+    challenge: &[u8],
+    nonce: Option<&[u8; BOT_AUTH_NONCE_LEN]>,
+) -> Zeroizing<Vec<u8>> {
+    let mut msg = Zeroizing::new(Vec::with_capacity(24 + uuid.len() + 1 + 96));
+    msg.extend_from_slice(if nonce.is_some() {
+        b"irchub-bot-challenge-v2|"
+    } else {
+        b"irchub-bot-challenge-v1|"
+    });
+    msg.extend_from_slice(uuid.as_bytes());
     msg.push(b'|');
     msg.extend_from_slice(hub_eph_pub);
     msg.extend_from_slice(challenge);
+    if let Some(n) = nonce {
+        msg.extend_from_slice(n);
+    }
+    msg
+}
+
+/// The transcript the hub signs (C hub_handle_frame phase 1): legacy (nonce
+/// None) "irchub-hub-auth-v2|" uuid "|" challenge(32) eph(32); 2.5.7 (HC-1,
+/// our v2 frame) "irchub-hub-auth-v3|" uuid "|" challenge eph nonce(32).
+pub fn hub_auth_transcript(
+    uuid: &str,
+    challenge: &[u8],
+    hub_eph_pub: &[u8],
+    nonce: Option<&[u8; BOT_AUTH_NONCE_LEN]>,
+) -> Vec<u8> {
+    let mut t = Vec::with_capacity(19 + uuid.len() + 1 + 96);
+    t.extend_from_slice(if nonce.is_some() {
+        b"irchub-hub-auth-v3|"
+    } else {
+        b"irchub-hub-auth-v2|"
+    });
+    t.extend_from_slice(uuid.as_bytes());
+    t.push(b'|');
+    t.extend_from_slice(challenge);
+    t.extend_from_slice(hub_eph_pub);
+    if let Some(n) = nonce {
+        t.extend_from_slice(n);
+    }
+    t
+}
+
+/// The bot's signature over [`bot_challenge_transcript`].
+fn sign_challenge(
+    state: &mut BotState,
+    challenge: &[u8],
+    hub_eph_pub: &[u8],
+    nonce: Option<&[u8; BOT_AUTH_NONCE_LEN]>,
+) -> Option<[u8; 64]> {
+    let (ed, _x) = hub_auth_key_decode(state)?;
+    let msg = bot_challenge_transcript(&state.bot_uuid, hub_eph_pub, challenge, nonce);
     Some(crypto::ed25519_sign(&ed, &msg))
 }
 
-/// Session key: HKDF(X25519(bot_x, hub_eph), salt = challenge,
-/// info = "irchub-bot-session-v1|" uuid).
+/// HKDF-SHA256 of the X25519 secret (C x25519_derive_session_key):
+/// v1 (legacy, nonce None): salt = challenge, info "irchub-bot-session-v1|"
+/// uuid; v2 (2.5.7, HC-1): salt = challenge || nonce, info
+/// "irchub-bot-session-v2|" uuid.  The salt copy is wiped.
+pub fn session_kdf(
+    shared: &[u8],
+    challenge: &[u8],
+    nonce: Option<&[u8; BOT_AUTH_NONCE_LEN]>,
+    uuid: &str,
+) -> Option<Key32> {
+    let info = format!(
+        "irchub-bot-session-v{}|{}",
+        if nonce.is_some() { 2 } else { 1 },
+        uuid
+    );
+    // C bounds the info in a 96-byte buffer
+    if info.len() >= 96 {
+        return None;
+    }
+    let mut salt = Zeroizing::new(Vec::with_capacity(32 + BOT_AUTH_NONCE_LEN));
+    salt.extend_from_slice(challenge);
+    if let Some(n) = nonce {
+        salt.extend_from_slice(n);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    crypto::hkdf_sha256(shared, &salt, info.as_bytes(), key.as_mut()).then_some(key)
+}
+
+/// Session key: [`session_kdf`] over X25519(bot_x, hub_eph).
 fn derive_session_key(
     state: &mut BotState,
     hub_eph_pub: &[u8; 32],
     challenge: &[u8],
+    nonce: Option<&[u8; BOT_AUTH_NONCE_LEN]>,
 ) -> Option<Key32> {
-    let (_ed, x) = bot_key_decode(state)?;
+    let (_ed, x) = hub_auth_key_decode(state)?;
     let Some(shared) = crypto::x25519_derive(&x, hub_eph_pub) else {
         logm!(state, L_INFO, "[HUB] X25519 derive failed\n");
         return None;
     };
-    let info = format!("irchub-bot-session-v1|{}", state.bot_uuid);
-    let mut key = Zeroizing::new([0u8; 32]);
-    if !crypto::hkdf_sha256(shared.as_ref(), challenge, info.as_bytes(), key.as_mut()) {
+    let Some(key) = session_kdf(shared.as_ref(), challenge, nonce, &state.bot_uuid) else {
         logm!(state, L_INFO, "[HUB] HKDF failed\n");
         return None;
-    }
+    };
     Some(key)
+}
+
+/// 2.5.7 (HC-1): the hub closed the link after our first frame and before
+/// any answer.  For the v2 frame that is what a 2.5.6 hub does: it is dialed
+/// with the legacy frame next (once, this round).
+fn hub_auth_dropped(state: &mut BotState, idx: Option<usize>) {
+    let Some(idx) = idx.filter(|&i| i < state.hubs.len() && i < MAX_HUBS) else {
+        return;
+    };
+    if !state.hub_auth_v2 {
+        return;
+    }
+    let he = &mut state.hubs[idx];
+    he.auth_mode = HubAuthMode::LegacyTry;
+    let log_it = !he.fallback_logged;
+    he.fallback_logged = true;
+    let addr = he.addr.clone();
+    state.hub_tried &= !(1u32 << idx); // the legacy try belongs to this round
+    if log_it {
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Hub {} dropped the v2 handshake frame (a 2.5.6 hub?): the next dial to it uses the legacy frame\n",
+            addr
+        );
+    }
+}
+
+/// Wipe this dial's handshake nonce (C hub_auth_nonce_wipe).
+fn hub_auth_nonce_wipe(state: &mut BotState) {
+    state.hub_auth_nonce.wipe();
 }
 
 fn close_socket(state: &mut BotState) {
@@ -322,6 +692,25 @@ fn close_socket(state: &mut BotState) {
 pub fn disconnect(state: &mut BotState) {
     let was_up = state.hub_authenticated;
     let was_dialing = state.hub.is_some() || state.hub_dial.is_some() || state.hub_connecting;
+    let was_stable =
+        was_up && state.hub_connect_time > 0 && now() - state.hub_connect_time >= LINK_STABLE_SECS;
+    if state.hub_auth_state == HubAuthState::SentUuid
+        && state.hub_auth_closed
+        && !state.hub_auth_answered
+    {
+        hub_auth_dropped(state, state.hub_dial_idx);
+    }
+    if state.hub_auth_state == HubAuthState::SentSignature
+        && state.hub_auth_closed
+        && !state.hub_authenticated
+    {
+        rekey_login_refused(state);
+    }
+    state.rekey_sent_at = 0; // an answer on this link is no longer coming
+    hub_auth_nonce_wipe(state);
+    state.hub_auth_v2 = false;
+    state.hub_auth_answered = false;
+    state.hub_auth_closed = false;
     close_socket(state);
     state.hub_connected = false;
     state.hub_authenticated = false;
@@ -344,13 +733,17 @@ pub fn disconnect(state: &mut BotState) {
     state.current_hub.clear();
     state.last_hub_connect_attempt = now();
     state.hub_cfg_synced = false;
-    if was_up {
+    if was_stable {
         // A link that worked and dropped (the hub restarting, most often): a
         // different hub next, after a short spread so bots do not all redial
         // in the same second; a lone hub is tried again.
         state.hub_tried = state.hub_dial_idx.filter(|&i| i < 32).map_or(0, |i| 1 << i);
         state.hub_rounds_failed = 0;
         state.hub_retry_delay = crypto::random_index(HUB_DROP_JITTER) as i64;
+    } else if was_up {
+        // Up for less than LINK_STABLE_SECS: no forgiveness, a failed attempt.
+        state.hub_tried |= state.hub_dial_idx.filter(|&i| i < 32).map_or(0, |i| 1 << i);
+        attempt_failed(state);
     } else if was_dialing {
         attempt_failed(state); // refused, timed out or dropped in the handshake
     }
@@ -390,6 +783,55 @@ fn link_ready(state: &BotState) -> bool {
     !state.hubs.is_empty() && state.hub.is_some() && state.hub_authenticated
 }
 
+/// 2.5.7 (HC-5): the C hub_link_seq_overdue test, pure:
+/// LINK_SEQ_DEADLINE after authentication (`connect_time`) the link must
+/// have seen the hub's "offer" and the hub's "go" for ours.
+pub fn link_seq_late(
+    authenticated: bool,
+    connect_time: i64,
+    offered: bool,
+    rx_seq: bool,
+    now: i64,
+) -> bool {
+    authenticated
+        && connect_time > 0
+        && !(offered && rx_seq)
+        && now - connect_time >= LINK_SEQ_DEADLINE
+}
+
+/// 2.5.7 (HC-5): a link past [`link_seq_late`] is dropped (a stripped offer
+/// or go would leave it unsequenced).  True = it was dropped.
+fn link_seq_overdue(state: &mut BotState, now: i64) -> bool {
+    if !link_seq_late(
+        state.hub_authenticated,
+        state.hub_connect_time,
+        state.hub_link_offered,
+        state.hub_link_rx_seq,
+        now,
+    ) {
+        return false;
+    }
+    logm!(
+        state,
+        L_INFO,
+        "[HUB] Warning: hub {} did not finish the sequenced link framing in {} s (its offer {}, its go {}): dropping the link\n",
+        state.current_hub,
+        LINK_SEQ_DEADLINE,
+        if state.hub_link_offered {
+            "seen"
+        } else {
+            "missing"
+        },
+        if state.hub_link_rx_seq {
+            "seen"
+        } else {
+            "missing"
+        }
+    );
+    disconnect(state);
+    true
+}
+
 /// Keepalive every 30 s, plus the self-throttling presence report.
 pub fn heartbeat(state: &mut BotState) {
     if state.hubs.is_empty()
@@ -400,6 +842,12 @@ pub fn heartbeat(state: &mut BotState) {
         return;
     }
     let now = now();
+    if link_seq_overdue(state, now) {
+        return;
+    }
+    if rekey_ack_overdue(state, now) {
+        return;
+    }
     send_presence(state, false);
     chan_event_flush_summary(state, now); // D42 summary of a quiet bot (O1)
     if now - state.last_hub_ping_time < 30 {
@@ -478,21 +926,32 @@ fn link_ord_bump(state: &mut BotState) {
     use std::os::unix::fs::OpenOptionsExt;
     let v = link_ord_read(state).max(state.link_ord) + 1;
     let tmp = format!("{LINK_ORD_FILE}.tmp");
-    let res = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(format!("{v}\n").as_bytes())?;
-            f.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&tmp, LINK_ORD_FILE))
-        .map(|()| {
-            crate::crypto::fsync_parent(LINK_ORD_FILE);
-            let _ = std::fs::remove_file(LINK_ORD_FILE_OLD); // carried over: the old name goes
-        });
+    // A stale or planted tmp is dropped (unlink never follows) and the file is
+    // created fresh, never through a symlink (review HC-9).
+    let open_tmp = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .mode(0o600)
+            .open(&tmp)
+    };
+    let res = match open_tmp() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            open_tmp()
+        }
+        r => r,
+    }
+    .and_then(|mut f| {
+        f.write_all(format!("{v}\n").as_bytes())?;
+        f.sync_all()
+    })
+    .and_then(|()| std::fs::rename(&tmp, LINK_ORD_FILE))
+    .map(|()| {
+        crate::crypto::fsync_parent(LINK_ORD_FILE);
+        let _ = std::fs::remove_file(LINK_ORD_FILE_OLD); // carried over: the old name goes
+    });
     if let Err(e) = res {
         logm!(
             state,
@@ -589,6 +1048,41 @@ fn send_upgrade_progress(state: &mut BotState, id: &str, status: &str) {
 }
 
 pub fn stage_tick(state: &mut BotState) {
+    // the stage's own report first: the hub hears "staged" or "failed" before
+    // the commit's outcome
+    stage_report(state);
+    if state.upgrade_commit_wait.is_empty() {
+        return;
+    }
+    if state.upgrade_id != state.upgrade_commit_wait {
+        state.upgrade_commit_wait.clear(); // aborted or replaced meanwhile
+        return;
+    }
+    let id = state.upgrade_commit_wait.clone();
+    let ver = state.upgrade_target.clone();
+    let st = updater::stage_state(&id, &ver);
+    if st == Ok(false) {
+        return;
+    }
+    state.upgrade_commit_wait.clear();
+    match st {
+        Ok(_) => {
+            let variant = state.upgrade_variant.clone();
+            commit_now(state, &id, &ver, &variant);
+        }
+        Err((code, note)) => {
+            let why = format!("stage {code}: {note}");
+            logm!(state, L_INFO, "[UPGRADE] Commit {} refused: {}\n", id, why);
+            // a signature or hash that does not hold is the release's fault:
+            // the run must stop, as at COMMIT
+            let integrity = code == "sig" || code == "hash";
+            send_upgrade_result(state, &id, if integrity { "fail" } else { "skip" }, &why);
+            state.upgrade_id.clear();
+        }
+    }
+}
+
+fn stage_report(state: &mut BotState) {
     let Some((id, status)) = updater::stage_tick() else {
         return;
     };
@@ -713,9 +1207,9 @@ pub fn report_upgrade_result(state: &mut BotState) {
 }
 
 /// Is this bot back where it was before an upgrade restart?  `Ok` when IRC
-/// is registered and every channel in `want_ops` is joined and opped; else
-/// the detail an "ok" sent at the cap carries.  `chans` is (name, joined,
-/// opped) for every channel the bot knows.
+/// is registered and every channel in `want_ops` that is still configured
+/// is joined and opped; else the detail an "ok" sent at the cap carries.
+/// `chans` is (name, joined, opped) for every channel the bot knows.
 pub fn ops_ready(
     irc_registered: bool,
     want_ops: &[String],
@@ -727,9 +1221,11 @@ pub fn ops_ready(
     let missing: Vec<&str> = want_ops
         .iter()
         .filter(|w| {
-            !chans
+            // a channel no longer configured can never be joined: not waited for
+            chans
                 .iter()
-                .any(|(n, joined, opped)| irc_eq(n, w) && *joined && *opped)
+                .find(|(n, _, _)| irc_eq(n, w))
+                .is_some_and(|(_, joined, opped)| !(*joined && *opped))
         })
         .map(String::as_str)
         .collect();
@@ -826,14 +1322,9 @@ fn handle_upgrade_prepare(state: &mut BotState, payload: &str) {
 /// every node would hit the same artifact, and the run must stop rather than
 /// retry it across the mesh.  Any other refusal is this bot's own: "skip".
 fn commit_err_is_integrity(err: &str) -> bool {
-    [
-        "SHA-256 mismatch",
-        "signature INVALID",
-        "is not a ircbot release",
-        "untrusted artifact URL",
-    ]
-    .iter()
-    .any(|m| err.contains(m))
+    [UPD_MARK_SHA, UPD_MARK_SIG, UPD_MARK_PRODUCT, UPD_MARK_URL]
+        .iter()
+        .any(|m| err.contains(m))
 }
 
 /// id|target_ver|variant — go.  Only an id we acknowledged at PREPARE, and
@@ -872,14 +1363,37 @@ fn handle_upgrade_commit(state: &mut BotState, payload: &str) {
         return;
     }
 
-    let variant = if variant.is_empty() {
-        state.upgrade_variant.clone()
-    } else {
-        variant
-    };
+    if !variant.is_empty() {
+        state.upgrade_variant = variant;
+    }
+    if state.upgrade_commit_wait == id {
+        return; // a repeat: the stage is already on it
+    }
+    if updater::stage_state(&id, &ver) != Ok(true) {
+        // Nothing staged (it expired, failed, or the run never sent STAGE):
+        // the stage thread gets the build ready, with its beats telling the
+        // hub it is alive, and stage_tick commits when it is (review UT-4).
+        let variant = state.upgrade_variant.clone();
+        updater::stage_start(&id, &ver, &variant);
+        state.upgrade_commit_wait = id.clone();
+        logm!(
+            state,
+            L_INFO,
+            "[UPGRADE] Commit {}: no build staged yet; staging {} first\n",
+            id,
+            ver
+        );
+        return;
+    }
+    let variant = state.upgrade_variant.clone();
+    commit_now(state, &id, &ver, &variant);
+}
+
+/// The staged build for this run goes in.  Returns only when it could not.
+fn commit_now(state: &mut BotState, id: &str, ver: &str, variant: &str) {
     // On success hub_commit() does not return: the process is replaced and
     // report_upgrade_result() reports in after the restart.
-    if let Err(e) = updater::hub_commit(state, &id, &ver, &variant) {
+    if let Err(e) = updater::hub_commit(state, id, ver, variant, true) {
         // Nothing was changed on disk; stay on this build and say why.
         logm!(state, L_INFO, "[UPGRADE] Commit {} refused: {}\n", id, e);
         let status = if commit_err_is_integrity(&e) {
@@ -887,7 +1401,7 @@ fn handle_upgrade_commit(state: &mut BotState, payload: &str) {
         } else {
             "skip"
         };
-        send_upgrade_result(state, &id, status, &e);
+        send_upgrade_result(state, id, status, &e);
         state.upgrade_id.clear();
     }
 }
@@ -906,6 +1420,7 @@ fn handle_upgrade_abort(state: &mut BotState, payload: &str) {
     logm!(state, L_INFO, "[UPGRADE] Abort {}: {}\n", id, reason);
     updater::stage_clear();
     state.upgrade_id.clear();
+    state.upgrade_commit_wait.clear();
     state.upgrade_prepared = 0;
     // Only the run that installed the build we are running may take it back.
     // A bot that refused the COMMIT (a bad hash, no .ircbot.pass) never moved,
@@ -927,8 +1442,21 @@ fn handle_upgrade_abort(state: &mut BotState, payload: &str) {
     }
 }
 
-/// Ingest a CMD_BOT_TREE push.  A malformed row is skipped, never partially
-/// applied.
+/// Control bytes and DEL in a hub-relayed display field become a space, so a
+/// relayed name cannot carry IRC colour/CTCP bytes or a stray CR into an
+/// admin's output (review 2026-12-13 HC-7; C tree_field_clean).  Each such
+/// byte is one ASCII char, so the char-wise map is byte-for-byte C's.
+fn tree_field_clean(s: &mut String) {
+    let bad = |c: char| c < '\x20' || c == '\x7f';
+    if s.contains(bad) {
+        *s = s.chars().map(|c| if bad(c) { ' ' } else { c }).collect();
+    }
+}
+
+/// Ingest a CMD_BOT_TREE push.  Every field is hub-supplied text that ends
+/// up in an admin's IRC client, so each one is length-capped and stripped of
+/// control bytes here rather than at render time.  A malformed row is
+/// skipped, never partially applied.
 fn process_tree(state: &mut BotState, payload: &str) {
     // Phase 5: keep the raw bytes so a later CMD_BOT_TREE_DELTA edits and
     // re-hashes exactly what the hub hashed.  Too large to hold means the delta
@@ -1006,6 +1534,11 @@ fn process_tree(state: &mut BotState, payload: &str) {
         if row.name == "-" {
             row.name.clear();
         }
+        tree_field_clean(&mut row.name);
+        tree_field_clean(&mut row.uuid);
+        tree_field_clean(&mut row.version);
+        tree_field_clean(&mut row.variant);
+        tree_field_clean(&mut row.server);
         row.depth = row.depth.clamp(0, MAX_TREE_DEPTH);
         rows.push(row);
     }
@@ -1109,7 +1642,6 @@ fn config_frame(state: &mut BotState, cmd: u8, raw: &[u8]) {
         request_config_pull(state, "bad header");
         return;
     };
-    let (base_hex, new_hex) = (base_hex.to_string(), new_hex.to_string());
     let Some(held) = state.cfg_text.as_ref() else {
         request_config_pull(state, "no base config");
         return;
@@ -1200,22 +1732,32 @@ fn process_tree_delta(state: &mut BotState, payload: &str) {
         request_tree_pull(state, "bad header");
         return;
     };
-    // The rows as the hub keys them; every key is unique and non-empty, or the
-    // hub sends the whole tree instead of a delta.
-    let rows: Vec<&str> = state
-        .bot_tree_raw
+    // The rows as the hub keys them, each with its key worked out once; every
+    // key is unique and non-empty, or the hub sends the whole tree instead of
+    // a delta.  `base` is our own copy so a pull can borrow the state.
+    let base = state.bot_tree_raw.clone();
+    let mut rows: Vec<(&str, &str)> = base
         .split('\n')
         .filter(|l| !l.is_empty())
+        .map(|l| (l, tree_row_uuid(l)))
         .collect();
     if rows.len() > TREE_DELTA_ROWS_MAX {
         // more rows than we track: pull rather than drop some
         request_tree_pull(state, "hash mismatch");
         return;
     }
-    let mut rows: Vec<String> = rows.into_iter().map(str::to_string).collect();
+    // An applicable delta deletes at most every old row and adds at most every
+    // new one, so more ops than twice the rows we track cannot be one: refuse
+    // a huge frame before it costs a rescan per op (as C).
+    let mut nops = 0usize;
     for op in lines.filter(|l| !l.is_empty()) {
+        nops += 1;
+        if nops > 2 * TREE_DELTA_ROWS_MAX {
+            request_tree_pull(state, "hash mismatch");
+            return;
+        }
         if let Some(u) = op.strip_prefix("-|") {
-            if let Some(i) = rows.iter().position(|r| tree_row_uuid(r) == u) {
+            if let Some(i) = rows.iter().position(|r| r.1 == u) {
                 rows.remove(i);
             }
         } else if let Some(rest) = op.strip_prefix("+|") {
@@ -1228,7 +1770,7 @@ fn process_tree_delta(state: &mut BotState, payload: &str) {
                 request_tree_pull(state, "hash mismatch");
                 return;
             }
-            if let Some(i) = rows.iter().position(|r| tree_row_uuid(r) == u) {
+            if let Some(i) = rows.iter().position(|r| r.1 == u) {
                 rows.remove(i);
             }
             if rows.len() >= TREE_DELTA_ROWS_MAX {
@@ -1240,16 +1782,21 @@ fn process_tree_delta(state: &mut BotState, payload: &str) {
                 0
             } else {
                 rows.iter()
-                    .position(|r| tree_row_uuid(r) == anchor)
+                    .position(|r| r.1 == anchor)
                     .map_or(rows.len(), |i| i + 1)
             };
-            rows.insert(pos, row.to_string());
+            rows.insert(pos, (row, u));
         }
     }
     let mut nraw = String::new();
-    for r in &rows {
+    for (r, _) in &rows {
         nraw.push_str(r);
         nraw.push('\n');
+    }
+    // C rebuilds into bot_tree_raw[TREE_RAW_MAX]: a larger tree is a pull.
+    if nraw.len() > TREE_RAW_MAX {
+        request_tree_pull(state, "hash mismatch");
+        return;
     }
     if tree_fnv64(&nraw) != want {
         request_tree_pull(state, "hash mismatch");
@@ -1264,7 +1811,14 @@ pub fn push_delta(state: &mut BotState, key: &str, value: &str, ts: i64) -> bool
     if key.is_empty() || !link_ready(state) {
         return false;
     }
-    let payload = format!("{}|{}|{}", key, value, if ts != 0 { ts } else { now() });
+    // h/n carry a name the full push escapes ('|' -> %7C); the hub stores the
+    // value as sent and splits the delta on '|'.
+    let wire = if key == "h" || key == "n" {
+        field_codec::escape(value)
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    };
+    let payload = format!("{}|{}|{}", key, wire, if ts != 0 { ts } else { now() });
     // The whole frame (length, IV, [cmd][len:4], payload, tag) must fit the
     // hub's MAX_BUFFER receive cap, as in C.
     if payload.len() > MAX_BUFFER - (4 + GCM_IV_LEN + 5 + GCM_TAG_LEN) {
@@ -1286,15 +1840,23 @@ pub fn push_delta(state: &mut BotState, key: &str, value: &str, ts: i64) -> bool
     }
 }
 
-fn chan_line(c: &crate::state::Chan) -> String {
-    format!(
-        "c|{}|{}|{}|{}|{}\n",
-        field_codec::escape(&c.name),
-        c.ckey,
+/// One c| line; it carries the channel key, so it is built in place in a
+/// pre-sized buffer (modes i32 + op + i64 stamp fit in the 64 spare bytes)
+/// that is wiped on drop.
+fn chan_line(c: &crate::state::Chan) -> Zeroizing<String> {
+    use std::fmt::Write as _;
+    let name = field_codec::escape(&c.name);
+    let mut l = Zeroizing::new(String::with_capacity(name.len() + c.ckey.len() + 64));
+    let _ = writeln!(
+        l,
+        "c|{}|{}|{}|{}|{}",
+        name,
+        c.ckey.as_str(),
         c.modes as i32,
         if c.is_managed { "add" } else { "del" },
         c.timestamp
-    )
+    );
+    l
 }
 
 /// hub_client_hublist_line(): hl|<addr>/<fp>,..., the hubs this bot dials,
@@ -1338,9 +1900,15 @@ fn hublist_line(state: &BotState) -> String {
 /// hub-authoritative and go via push_admin_delta; s|, u|, g|, l|, i|, k| are
 /// local-only.  Under opt 'h' c| is omitted: the bot refuses join/part
 /// locally, so its c| records can only be the hub's own copy.
-pub fn generate_config_payload(state: &BotState) -> String {
-    let max = MAX_BUFFER - 64;
-    let mut out = String::new();
+///
+/// HC-2: the payload is built whole (up to CFG_PUSH_BUF) and push_config cuts
+/// it into frames; `ban_end[i]` is the offset just past cfg_bans[i]'s B| line
+/// (0 when none was written).
+fn generate_config_payload(state: &BotState, ban_end: &mut [usize]) -> Zeroizing<String> {
+    let max = CFG_PUSH_BUF;
+    // Channel keys ride the c|/K| lines: one buffer sized to the cap up front
+    // (every append below stays under it), wiped on drop, as C wipes its own.
+    let mut out = Zeroizing::new(String::with_capacity(max));
     let hub_only = state.is_opt_set(OPT_HUB_ONLY_MUTATIONS);
     // 2.5.5: the network id this bot holds and the hubs it dials lead the
     // push, so a push the hub splits carries them in its first frame (the
@@ -1381,7 +1949,7 @@ pub fn generate_config_payload(state: &BotState) -> String {
     }
     // Bot-written bans (automatic bans) the hub has not got yet -- written
     // while the link was down.  Always pushed, whatever opt 'h' says (D43).
-    for b in &state.cfg_bans {
+    for (i, b) in state.cfg_bans.iter().enumerate() {
         if !b.push_pending || state.bot_uuid.is_empty() || b.setter != state.bot_uuid {
             continue;
         }
@@ -1392,6 +1960,9 @@ pub fn generate_config_payload(state: &BotState) -> String {
             break;
         }
         out.push_str(&l);
+        if let Some(e) = ban_end.get_mut(i) {
+            *e = out.len(); // HC-2: written, ends here
+        }
     }
     let mut add = |s: String| {
         if out.len() + s.len() < max {
@@ -1505,10 +2076,13 @@ pub fn send_chan_reply(
     if !state.hub_connected || !state.hub_authenticated || state.hub.is_none() {
         return false;
     }
-    let payload = Zeroizing::new(format!(
-        "{request_id}|{kind}|{}|{status}|{data}",
-        field_codec::escape(channel)
-    ));
+    use std::fmt::Write as _;
+    // `data` may be a channel key: built in place in a buffer that never
+    // regrows, wiped on drop.
+    let chan = field_codec::escape(channel);
+    let need = request_id.len() + kind.len() + chan.len() + status.len() + data.len() + 4;
+    let mut payload = Zeroizing::new(String::with_capacity(need));
+    let _ = write!(payload, "{request_id}|{kind}|{chan}|{status}|{data}");
     if payload.len() >= MAX_CHAN + MAX_KEY + 96 {
         return false;
     }
@@ -1582,6 +2156,9 @@ pub fn push_admin_delta(state: &mut BotState) {
     }
 }
 
+/// HC-2: the full push is built whole, then split into frames of at most this.
+const CFG_PUSH_BUF: usize = 8 * MAX_BUFFER;
+
 /// Push this bot's own config (after authentication, after changes).
 pub fn push_config(state: &mut BotState) {
     if !link_ready(state) {
@@ -1595,7 +2172,8 @@ pub fn push_config(state: &mut BotState) {
         );
         return;
     }
-    let payload = generate_config_payload(state);
+    let mut ban_end = vec![0usize; state.cfg_bans.len()];
+    let payload = generate_config_payload(state, &mut ban_end);
     // 2.5.5 F1: a mask the payload left out (check not passed) is held, so it
     // goes out as a delta once the check passes (review I2).
     if !state.actual_hostname.is_empty()
@@ -1614,13 +2192,54 @@ pub fn push_config(state: &mut BotState) {
         "[HUB-SYNC] Pushing config to hub ({} bytes)\n",
         payload.len()
     );
-    if send_frame(state, CMD_CONFIG_PUSH, payload.as_bytes()) {
-        for b in &mut state.cfg_bans {
-            b.push_pending = false;
+    // HC-2: several CMD_CONFIG_PUSH frames cut at line boundaries (the hub
+    // applies each line on its own; ni|/hl| lead, so they ride the first
+    // frame).  push_pending is cleared only for B| lines of a frame that
+    // went out.
+    let chunk_cap = MAX_BUFFER - 64;
+    let total = payload.len();
+    let pb = payload.as_bytes();
+    let (mut start, mut frames, mut ok) = (0usize, 0usize, true);
+    while start < total {
+        let mut end = total;
+        if total - start > chunk_cap {
+            end = start + chunk_cap;
+            while end > start && pb[end - 1] != b'\n' {
+                end -= 1;
+            }
+            if end == start {
+                ok = false; // one line over a frame
+                break;
+            }
         }
-        logm!(state, L_INFO, "[HUB] Config pushed to hub\n");
+        if !send_frame(state, CMD_CONFIG_PUSH, &pb[start..end]) {
+            ok = false;
+            break;
+        }
+        frames += 1;
+        for (i, b) in state.cfg_bans.iter_mut().enumerate() {
+            if ban_end[i] > start && ban_end[i] <= end {
+                b.push_pending = false;
+            }
+        }
+        start = end;
+    }
+    if ok {
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Config pushed to hub ({} frame{})\n",
+            frames,
+            if frames == 1 { "" } else { "s" }
+        );
     } else {
-        logm!(state, L_INFO, "[HUB] Failed to push config\n");
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Failed to push config ({} of {} bytes sent)\n",
+            start,
+            total
+        );
     }
 }
 
@@ -1635,11 +2254,7 @@ pub fn push_channel(state: &mut BotState, ci: usize) {
     let Some(c) = state.chans.get(ci).filter(|c| c.is_managed && c.l_ts > 0) else {
         return;
     };
-    let (payload, name, modes) = (
-        zeroize::Zeroizing::new(channel::format_k(c)),
-        c.name.clone(),
-        c.modes as i32,
-    );
+    let (payload, name, modes) = (channel::format_k(c), c.name.clone(), c.modes as i32);
     if !payload.is_empty() && send_frame(state, CMD_CONFIG_PUSH, payload.as_bytes()) {
         state.chans[ci].enf_pending = false;
         logm!(
@@ -1740,6 +2355,57 @@ fn event_clean(cap: usize, src: &str) -> String {
         });
     }
     out
+}
+
+/// A CMD_BOT_FLOOD source: printable, no '|', no space, 1..FLOOD_SRC_MAX.
+pub fn flood_src_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= FLOOD_SRC_MAX
+        && s.bytes().all(|c| c > 0x20 && c < 0x7f && c != b'|')
+}
+
+/// hub_client_flood_report(): one CMD_BOT_FLOOD line (monotonic ms times;
+/// until 0 = lifted).  False when not sent: no 2.5.7 hub link, a bad source,
+/// or over FLOOD_REPORT_MAX in the window (the next link-up replays).
+pub fn flood_report(
+    state: &mut BotState,
+    kind: &str,
+    source: &str,
+    n: i32,
+    s: i32,
+    since_ms: i64,
+    until_ms: i64,
+) -> bool {
+    if !flood_src_ok(source)
+        || !state.flood.hub_link_v2
+        || state.hub.is_none()
+        || !state.hub_authenticated
+    {
+        return false;
+    }
+    let t = now();
+    if t - state.flood.rep_window >= FLOOD_REPORT_WINDOW_SECS {
+        state.flood.rep_window = t;
+        state.flood.rep_count = 0;
+    }
+    if state.flood.rep_count >= FLOOD_REPORT_MAX {
+        return false;
+    }
+    // monotonic ms -> unix seconds (C's truncating division)
+    let mono = crate::chanflood::now_ms();
+    let since = if since_ms > 0 {
+        (t - (mono - since_ms) / 1000).max(0)
+    } else {
+        0
+    };
+    let until = if until_ms > 0 {
+        t + (until_ms - mono + 999) / 1000
+    } else {
+        0
+    };
+    let out = format!("{kind}|{source}|{}:{}|{since}|{until}", n.max(0), s.max(0));
+    state.flood.rep_count += 1;
+    send_frame(state, CMD_BOT_FLOOD, out.as_bytes())
 }
 
 /// CMD_CHAN_EVENT (D42): one enforcement action, bot-side rate limited
@@ -1890,136 +2556,39 @@ fn apply_purge(state: &mut BotState, arg: &str) -> usize {
     purged
 }
 
-fn set<'a>(r: &[Conv<'a>], i: usize) -> Option<Conv<'a>> {
-    r.get(i).copied()
-}
-
-/// c| from the hub: chan|key|modes|op|ts, chan||modes|op|ts, or the older
-/// chan|key|op|ts / chan||op|ts.  Variables carry over between the attempts
-/// exactly as the chained sscanf calls in hub_client.c do.
-fn parse_hub_chan(data: &str) -> Option<(String, String, u32, String, i64)> {
-    let (mut chan, mut key, mut op) = ("", "", "");
-    let (mut modes, mut ts) = (0i64, 0i64);
-    let r = sscanf(
-        data,
-        &[
-            Fmt::Set(64, P),
-            Fmt::Lit("|"),
-            Fmt::Set(30, P),
-            Fmt::Lit("|"),
-            Fmt::Int,
-            Fmt::Lit("|"),
-            Fmt::Set(7, P),
-            Fmt::Lit("|"),
-            Fmt::Int,
-        ],
-    );
-    if let Some(v) = set(&r, 0) {
-        chan = v.s();
+/// c| from the hub, held to HC-14's strictness (review 2026-12-17 RHC-C1):
+/// chan|key|modes|op|ts, or chan|key|op|ts (modes 0).  The key may be empty:
+/// the hubs write chan|key|modes|op, chan||modes|op and, for a deleted
+/// channel, chan||del (hub_storage_update_global_entry), each with |ts.  The
+/// op is exactly add or del and every number a strict stamp; anything else
+/// (a 3-field line without its stamp, an unknown op) is skipped.  C
+/// hub_chan_rec_parse.
+fn parse_hub_chan(data: &str) -> Option<(String, Zeroizing<String>, u32, &str, i64)> {
+    let f: Vec<&str> = data.splitn(6, '|').collect();
+    let n = f.len();
+    if n != 4 && n != 5 {
+        return None;
     }
-    if let Some(v) = set(&r, 1) {
-        key = v.s();
+    let op = f[n - 2];
+    if f[0].is_empty() || f[0].len() >= MAX_CHAN || f[1].len() >= MAX_KEY {
+        return None;
     }
-    if let Some(v) = set(&r, 2) {
-        modes = v.i();
+    if op != "add" && op != "del" {
+        return None;
     }
-    if let Some(v) = set(&r, 3) {
-        op = v.s();
-    }
-    if let Some(v) = set(&r, 4) {
-        ts = v.i();
-    }
-    let mut parsed = r.len();
-    if parsed < 5 {
-        modes = 0;
-        let r = sscanf(
-            data,
-            &[
-                Fmt::Set(64, P),
-                Fmt::Lit("||"),
-                Fmt::Int,
-                Fmt::Lit("|"),
-                Fmt::Set(7, P),
-                Fmt::Lit("|"),
-                Fmt::Int,
-            ],
-        );
-        if let Some(v) = set(&r, 0) {
-            chan = v.s();
-        }
-        if let Some(v) = set(&r, 1) {
-            modes = v.i();
-        }
-        if let Some(v) = set(&r, 2) {
-            op = v.s();
-        }
-        if let Some(v) = set(&r, 3) {
-            ts = v.i();
-        }
-        parsed = r.len();
-        if parsed >= 4 {
-            key = "";
-        } else {
-            modes = 0;
-            let r = sscanf(
-                data,
-                &[
-                    Fmt::Set(64, P),
-                    Fmt::Lit("|"),
-                    Fmt::Set(30, P),
-                    Fmt::Lit("|"),
-                    Fmt::Set(7, P),
-                    Fmt::Lit("|"),
-                    Fmt::Int,
-                ],
-            );
-            if let Some(v) = set(&r, 0) {
-                chan = v.s();
-            }
-            if let Some(v) = set(&r, 1) {
-                key = v.s();
-            }
-            if let Some(v) = set(&r, 2) {
-                op = v.s();
-            }
-            if let Some(v) = set(&r, 3) {
-                ts = v.i();
-            }
-            parsed = r.len();
-            if parsed < 3 {
-                let r = sscanf(
-                    data,
-                    &[
-                        Fmt::Set(64, P),
-                        Fmt::Lit("||"),
-                        Fmt::Set(7, P),
-                        Fmt::Lit("|"),
-                        Fmt::Int,
-                    ],
-                );
-                if let Some(v) = set(&r, 0) {
-                    chan = v.s();
-                }
-                if let Some(v) = set(&r, 1) {
-                    op = v.s();
-                }
-                if let Some(v) = set(&r, 2) {
-                    ts = v.i();
-                }
-                parsed = r.len();
-                key = "";
-            }
-        }
-    }
-    (parsed >= 3).then(|| {
-        (
-            chan.to_string(),
-            key.to_string(),
-            modes as i32 as u32,
-            op.to_string(),
-            ts,
-        )
-    })
+    let modes = if n == 5 {
+        config::stamp_parse(f[2])?
+    } else {
+        0
+    };
+    let ts = config::stamp_parse(f[n - 1])?;
+    Some((
+        f[0].to_string(),
+        Zeroizing::new(f[1].to_string()),
+        modes as i32 as u32,
+        op,
+        ts,
+    ))
 }
 
 fn sync_channel_line(state: &mut BotState, data: &str) -> bool {
@@ -2027,6 +2596,16 @@ fn sync_channel_line(state: &mut BotState, data: &str) -> bool {
         return false;
     };
     field_codec::unescape_inplace(&mut chan);
+    if !crate::chancmd::key_valid(&key) {
+        // the one key check (review 2026-12-13 CG-2)
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Ignoring a c| line with an invalid key for {}\n",
+            chan
+        );
+        return false;
+    }
     let is_add = op == "add";
     let ci = channel::find(state, &chan);
     logm!(
@@ -2046,6 +2625,7 @@ fn sync_channel_line(state: &mut BotState, data: &str) -> bool {
             // c| is existence and the admin's key; its modes field is the
             // hub's copy of K| (the authority, applied when it arrives).
             let c = &mut state.chans[ci];
+            c.ckey.zeroize();
             c.ckey = trunc_string(&key, MAX_KEY);
             c.modes = modes & (crate::state::M_K | crate::state::M_I);
             c.is_managed = true;
@@ -2065,7 +2645,7 @@ fn sync_channel_line(state: &mut BotState, data: &str) -> bool {
         }
         Some(ci) => {
             let c = &state.chans[ci];
-            if !lww_accepts(ts, is_add, c.timestamp, c.is_managed) {
+            if !lww_accepts_ckey(ts, is_add, &key, c.timestamp, c.is_managed, &c.ckey) {
                 logm!(
                     state,
                     L_DEBUG,
@@ -2077,6 +2657,7 @@ fn sync_channel_line(state: &mut BotState, data: &str) -> bool {
                 return false;
             }
             let c = &mut state.chans[ci];
+            c.ckey.zeroize(); // the old key, before it is replaced
             c.ckey = trunc_string(&key, MAX_KEY);
             if c.l_ts == 0 {
                 c.modes = modes & (crate::state::M_K | crate::state::M_I);
@@ -2089,7 +2670,7 @@ fn sync_channel_line(state: &mut BotState, data: &str) -> bool {
                 channel::learned_forget(c);
             }
             channel::key_refresh(c);
-            let (status, ckey) = (c.status, c.key.clone());
+            let (status, ckey) = (c.status, Zeroizing::new(c.key.clone()));
             logm!(state, L_INFO, "[HUB] Updated channel: {} ({})\n", chan, op);
             // a channel removed takes its oper bindings with it, at the same
             // stamp, as on every hub (user_flags plan U6)
@@ -2119,7 +2700,7 @@ fn sync_channel_line(state: &mut BotState, data: &str) -> bool {
                 if ckey.is_empty() {
                     ircf!(state, "JOIN {}\r\n", chan);
                 } else {
-                    ircf!(state, "JOIN {} {}\r\n", chan, ckey);
+                    ircf!(state, "JOIN {} {}\r\n", chan, ckey.as_str());
                 }
             }
             true
@@ -2229,11 +2810,28 @@ fn sync_mask_line(state: &mut BotState, data: &str, saved: &[MaskRecord]) {
         return;
     }
     let uuid = trunc_string(f[0], UUID_BUF);
-    let mut mask = trunc_string(f[1], MAX_MASK_LEN);
-    field_codec::unescape_inplace(&mut mask);
+    let mask = field_codec::unescape(f[1]).into_owned();
+    if f[1].len() >= MAX_MASK_LEN || field_codec::escape(&mask).len() >= MAX_MASK_LEN {
+        logm!(
+            state,
+            L_INFO,
+            "[HUB-SYNC] Ignoring an m| line with an over-long mask\n"
+        );
+        return;
+    }
     let act = trunc_string(f[2], 8);
-    let (last_used, ts) = (atoll(f[3]), atoll(f[4]));
-    let is_active = act.starts_with("add");
+    // Strict stamps and an exact action word (HC-14); a malformed record is
+    // skipped, never taken at 0.
+    let (Some(last_used), Some(ts)) = (
+        config::stamp_parse(f[3]),
+        config::stamp_parse(f[4].split('|').next().unwrap_or("")),
+    ) else {
+        return;
+    };
+    if act != "add" && act != "del" {
+        return;
+    }
+    let is_active = act == "add";
     let mut mi = state
         .mask_records
         .iter()
@@ -2445,9 +3043,14 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
         None
     };
 
-    let work = crate::cstr::trunc(payload, MAX_CONFIG_PAYLOAD);
+    // Cut at the largest frame, never MAX_CONFIG_PAYLOAD: a payload can be up to
+    // MAX_HUB_FRAME-33 and must not lose its tail (review HC-10).
+    let work = crate::cstr::trunc(payload, MAX_HUB_FRAME);
     let mut listed: Vec<String> = Vec::new();
     let mut updates = 0;
+    // R| / U|: the order's log line waits for the U| after it (2.5.7 HP-1)
+    let (mut saw_order, mut order_new, mut saw_unplaced, mut unplaced_new) =
+        (false, false, false, false);
     for line in work.split('\n').filter(|l| !l.is_empty()) {
         if line.len() < 2 || line.starts_with('#') {
             continue;
@@ -2470,7 +3073,7 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
             .or_else(|| line.strip_prefix("uc|"))
         {
             // counted against the saved tables after the parse
-            if access::ingest(state, line.as_bytes()[1] as char, body, false).is_none() {
+            if access::ingest(state, line.as_bytes()[1] as char, body).is_none() {
                 logm!(
                     state,
                     L_DEBUG,
@@ -2529,7 +3132,7 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
                 sync_user_line(state, b[0] as char, data, &saved_users);
                 false
             }
-            b'O' => match config::parse_opt_line(data) {
+            b'O' => match config::parse_opt_line_strict(data) {
                 Some((flags, ts))
                     if opt_accepts(ts, &flags, state.opt_flags_ts, &state.opt_flags) =>
                 {
@@ -2562,9 +3165,28 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
                         "[HUB-SYNC] Malformed {}| record ignored\n",
                         b[0] as char
                     );
-                } else if b[0] == b'R' && had != Some(state.pool_order.generation) {
-                    state.pool_dial_at = 0; // its turn, not a wait drawn before it
-                    pool::log_order(state);
+                } else if b[0] == b'R' {
+                    saw_order = true;
+                    if had != Some(state.pool_order.generation) {
+                        state.pool_dial_at = 0; // its turn, not a wait drawn before it
+                        order_new = true; // logged after the parse, with its U|
+                    }
+                }
+                false
+            }
+            // I|/U| (2.5.7 PL-2, HP-1): volatile, never saved (pool.rs)
+            b'I' | b'U' => {
+                let (was_unplaced, was_known) = (state.pool_unplaced, state.pool_unplaced_known);
+                if !pool::ingest_volatile(state, b[0], data) {
+                    logm!(
+                        state,
+                        L_DEBUG,
+                        "[HUB-SYNC] Malformed {}| record ignored\n",
+                        b[0] as char
+                    );
+                } else if b[0] == b'U' {
+                    saw_unplaced = true;
+                    unplaced_new = !was_known || was_unplaced != state.pool_unplaced;
                 }
                 false
             }
@@ -2582,6 +3204,14 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
         if applied {
             updates += 1;
         }
+    }
+
+    // An R| with no U| beside it: a 2.5.6 hub, which never says why.
+    if saw_order && !saw_unplaced {
+        state.pool_unplaced_known = false;
+    }
+    if order_new || (saw_order && unplaced_new && state.pool_order.ids.is_empty()) {
+        pool::log_order(state);
     }
 
     if has_trust_set {
@@ -3031,8 +3661,14 @@ fn user_chan_result(state: &mut BotState, payload: &str) {
     let (Some(rid), Some(status)) = (t.next(), t.next()) else {
         return;
     };
+    // As C's "%32[^|]|%7[^|]|...": an empty rid or status, or a rid over its
+    // field, is refused; a status over its field is cut and its detail lost.
+    if rid.is_empty() || rid.len() > USER_CHAN_RID_MAX || status.is_empty() {
+        return;
+    }
     let detail: String = t
         .next()
+        .filter(|_| status.len() < 8)
         .unwrap_or("")
         .split(['\r', '\n'])
         .next()
@@ -3206,11 +3842,6 @@ fn net_held(state: &mut BotState, payload: &str) {
 
 fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
     match cmd {
-        CMD_PING => {
-            if !HIDEPINGPONG {
-                logm!(state, L_DEBUG, "[HUB] Received PING from hub\n");
-            }
-        }
         CMD_BOT_TREE => process_tree(state, payload),
         CMD_BOT_TREE_DELTA => process_tree_delta(state, payload),
         CMD_CRON_SET => updater::cron_set(payload == "on"),
@@ -3247,12 +3878,18 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
                 .then(|| crypto::b64_decode(payload))
                 .flatten()
                 .filter(|d| d.len() == 32);
-            let to = raw.and_then(|raw| {
-                state
-                    .hubs
-                    .iter()
-                    .position(|h| h.ed_pub_set && crate::crypto::ct_eq(&h.ed_pub[..], &raw[..]))
-            });
+            // Two entries can pin one key (the same hub as v4 and [v6]): any
+            // of them being the one we are on is "already there", else the
+            // first one.
+            let (mut to, mut here) = (None, false);
+            if let Some(raw) = raw {
+                for (i, h) in state.hubs.iter().enumerate() {
+                    if h.ed_pub_set && crate::crypto::ct_eq(&h.ed_pub[..], &raw[..]) {
+                        to.get_or_insert(i);
+                        here |= Some(i) == state.hub_dial_idx;
+                    }
+                }
+            }
             match to {
                 // never a hub this bot did not pin itself
                 None => logm!(
@@ -3260,7 +3897,7 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
                     L_INFO,
                     "[HUB] Asked to move to a hub not in my list; staying\n"
                 ),
-                Some(to) if Some(to) == state.hub_dial_idx => {} // already there
+                Some(_) if here => {} // already there
                 Some(to) => {
                     let addr = state.hubs[to].addr.clone();
                     logm!(
@@ -3277,7 +3914,6 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
             }
         }
         // CMD_CONFIG_DATA / CMD_CONFIG_DELTA arrive as raw bytes: config_frame.
-        CMD_UPDATE_PUBKEY => {}
         CMD_BOT_KEY_UPDATE => {
             // Private keys never cross the wire; rekey is bot-local.
             logm!(
@@ -3354,6 +3990,11 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
         CMD_UPGRADE_PREPARE if !payload.is_empty() => handle_upgrade_prepare(state, payload),
         CMD_UPGRADE_COMMIT if !payload.is_empty() => handle_upgrade_commit(state, payload),
         CMD_UPGRADE_ABORT if !payload.is_empty() => handle_upgrade_abort(state, payload),
+        CMD_REKEY_ACK if !payload.is_empty() => rekey_ack(state, payload), // 2.5.7 (CM-4)
+        // 2.5.7 (BF-3): "<host|user name>" or "*"
+        CMD_FLOOD_CLEAR if !payload.is_empty() && payload.len() <= FLOOD_SRC_MAX => {
+            crate::botflood::clear(state, payload)
+        }
         CMD_BOT_MSG if !payload.is_empty() => {
             logm!(
                 state,
@@ -3367,7 +4008,8 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
     }
 }
 
-/// Dial a random configured hub (blocking connect, 10 s) and send our UUID.
+/// Start or advance a non-blocking hub dial. Each address has a five-second
+/// timeout. The UUID is sent by `hub_dial_up` once connected.
 pub fn connect(state: &mut BotState) {
     if state.hub_dial.is_some() {
         hub_dial_tick(state);
@@ -3396,7 +4038,7 @@ pub fn connect(state: &mut BotState) {
         hold(state);
         return;
     }
-    if state.hub_key.is_empty() {
+    if state.hub_key.as_str().is_empty() {
         logm!(
             state,
             L_INFO,
@@ -3405,12 +4047,12 @@ pub fn connect(state: &mut BotState) {
         hold(state);
         return;
     }
-    if state.hub_key.len() != COMBINED_KEY_B64 {
+    if state.hub_key.as_str().len() != COMBINED_KEY_B64 {
         logm!(
             state,
             L_INFO,
             "[HUB] Cannot connect: bot key length wrong ({} chars, need {}). Re-run 'ircbot -setup' to regenerate identity.\n",
-            state.hub_key.len(),
+            state.hub_key.as_str().len(),
             COMBINED_KEY_B64
         );
         hold(state);
@@ -3527,11 +4169,8 @@ pub fn connect(state: &mut BotState) {
             return;
         }
     };
-    let (host, port) = (host.to_string(), port.to_string());
     state.hub_dial = Some(HubDial {
         original: hub_original,
-        host,
-        port,
         addrs,
         next: 0,
         conn: None,
@@ -3547,8 +4186,6 @@ pub fn connect(state: &mut BotState) {
 /// blocking dial did.  state.hub stays None until the link is up.
 pub struct HubDial {
     original: String,
-    host: String,
-    port: String,
     addrs: Vec<std::net::SocketAddr>,
     next: usize,
     conn: Option<(mio::net::TcpStream, mio::Token)>,
@@ -3639,15 +4276,10 @@ fn hub_dial_next(state: &mut BotState) {
             return;
         };
         let Some(&addr) = d.addrs.get(d.next) else {
-            let (host, port) = (d.host.clone(), d.port.clone());
+            // the address as configured ("[v6]:port" keeps its brackets), as C
+            let original = std::mem::take(&mut d.original);
             state.hub_dial = None;
-            logm!(
-                state,
-                L_INFO,
-                "[HUB] Failed to connect to {}:{}\n",
-                host,
-                port
-            );
+            logm!(state, L_INFO, "[HUB] Failed to connect to {}\n", original);
             state.hub_connecting = false;
             attempt_failed(state);
             return;
@@ -3724,12 +4356,73 @@ fn hub_dial_up(state: &mut BotState) {
     state.hub_auth_state = HubAuthState::None;
     state.current_hub = d.original;
 
-    let uuid = state.bot_uuid.clone();
-    let mut frame = (uuid.len() as u32).to_be_bytes().to_vec();
-    frame.extend_from_slice(uuid.as_bytes());
+    // 2.5.7 (HC-1): uuid(36) || nonce(32), unless this unpinned hub dropped
+    // that frame (a 2.5.6 hub): then the bare uuid, the legacy frame.  The
+    // legacy try is spent here; a legacy link that works keeps the hub on it.
+    hub_auth_nonce_wipe(state);
+    state.hub_auth_answered = false;
+    state.hub_auth_closed = false;
+    let idx = state
+        .hub_dial_idx
+        .filter(|&i| i < state.hubs.len() && i < MAX_HUBS);
+    state.hub_auth_v2 = match idx {
+        None => true,
+        Some(i) => state.hubs[i].auth_mode == HubAuthMode::V2,
+    };
+    if let Some(i) = idx {
+        let he = &mut state.hubs[i];
+        if he.auth_mode == HubAuthMode::LegacyTry {
+            he.auth_mode = HubAuthMode::V2;
+        }
+    }
+    let bad_uuid = state.bot_uuid.len() != BOT_UUID_TEXT_LEN;
+    let mut no_nonce = false;
+    if !bad_uuid && state.hub_auth_v2 {
+        let mut n = Zeroizing::new([0u8; BOT_AUTH_NONCE_LEN]);
+        no_nonce = !crypto::random_bytes(n.as_mut());
+        state.hub_auth_nonce.set(&n);
+    }
+    if bad_uuid || no_nonce {
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Cannot start the handshake with {} ({})\n",
+            state.current_hub,
+            if bad_uuid {
+                "bad bot uuid"
+            } else {
+                "no random nonce"
+            }
+        );
+        state.hub_connecting = false;
+        disconnect(state);
+        return;
+    }
+    let body_len = BOT_UUID_TEXT_LEN
+        + if state.hub_auth_v2 {
+            BOT_AUTH_NONCE_LEN
+        } else {
+            0
+        };
+    let mut frame = Zeroizing::new(Vec::with_capacity(4 + BOT_AUTH_V2_FRAME_LEN));
+    frame.extend_from_slice(&(body_len as u32).to_be_bytes());
+    frame.extend_from_slice(state.bot_uuid.as_bytes());
+    if state.hub_auth_v2 {
+        frame.extend_from_slice(state.hub_auth_nonce.get());
+    }
     if send_raw(state, &frame) {
         state.hub_auth_state = HubAuthState::SentUuid;
-        logm!(state, L_INFO, "[HUB] Connected to {}.\n", state.current_hub);
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Connected to {}{}.\n",
+            state.current_hub,
+            if state.hub_auth_v2 {
+                ""
+            } else {
+                " (legacy handshake)"
+            }
+        );
     }
     state.hub_connecting = false;
 }
@@ -3774,6 +4467,7 @@ pub fn handle_event(state: &mut BotState, token: mio::Token, readable: bool, wri
         // so the MODE lines it causes (a batched election's CMD_CHAN_DOs)
         // leave packed, several changes per line, instead of one each
         // through the burst.
+        let signed_before = state.hub_auth_state == HubAuthState::SentSignature;
         crate::sendq::hold(state);
         let go = rx_frames(state, token);
         crate::sendq::release(state);
@@ -3784,13 +4478,29 @@ pub fn handle_event(state: &mut BotState, token: mio::Token, readable: bool, wri
             Ok(ReadOutcome::Full) => continue,
             Ok(ReadOutcome::Drained) => return,
             Ok(ReadOutcome::Eof) | Err(_) => {
-                if state.hub.as_ref().map(|h| h.token) == Some(token) {
+                if let Some(h) = state.hub.as_ref().filter(|h| h.token == token) {
+                    // the hub closed (or reset) the link (2.5.7, HC-1)
+                    if eof_is_refusal(
+                        h.rbuf.len() <= h.roff,
+                        signed_before,
+                        state.hub_auth_state == HubAuthState::SentSignature,
+                    ) {
+                        state.hub_auth_closed = true;
+                    }
                     disconnect(state);
                 }
                 return;
             }
         }
     }
+}
+
+/// RHC-D3: a close with no partial frame left is "the hub closed it first".
+/// It counts as a refusal only if the hub could have seen our answer: one
+/// signed while draining the very read that brought the close was never
+/// delivered, so that close is a plain disconnect.
+fn eof_is_refusal(no_partial: bool, signed_before: bool, signed_now: bool) -> bool {
+    no_partial && (signed_before || !signed_now)
 }
 
 /// Every complete frame in the read buffer, one at a time (a handler may drop
@@ -3806,7 +4516,7 @@ fn rx_frames(state: &mut BotState, token: mio::Token) -> bool {
                 None
             } else {
                 let len = u32::from_be_bytes([unread[0], unread[1], unread[2], unread[3]]) as usize;
-                if len == 0 || len > MAX_HUB_FRAME || len > i32::MAX as usize {
+                if len == 0 || len > MAX_HUB_FRAME {
                     Some(Err(()))
                 } else if unread.len() < 4 + len {
                     None
@@ -3836,6 +4546,7 @@ fn rx_frames(state: &mut BotState, token: mio::Token) -> bool {
 
 fn process_packet(state: &mut BotState, body: &[u8]) {
     if !state.hub_authenticated {
+        state.hub_auth_answered = true;
         match state.hub_auth_state {
             HubAuthState::SentUuid => handle_challenge(state, body),
             HubAuthState::SentSignature => handle_ack(state, body),
@@ -3845,7 +4556,15 @@ fn process_packet(state: &mut BotState, body: &[u8]) {
     }
     state.last_hub_activity = now();
     if body.len() <= GCM_IV_LEN + GCM_TAG_LEN {
-        disconnect(state); // too short to be a sealed frame (the C bot drops it too)
+        // a post-auth frame too short to hold IV + tag + a command byte is a
+        // protocol violation: fail secure (HC-11)
+        logm!(
+            state,
+            L_INFO,
+            "[HUB] Short frame from hub (len={}): disconnecting\n",
+            body.len()
+        );
+        disconnect(state);
         return;
     }
     // Review 6: on a sequenced link the frame must be the next one.
@@ -3891,6 +4610,11 @@ fn process_packet(state: &mut BotState, body: &[u8]) {
         }
         return;
     }
+    if link_seq_overdue(state, now()) {
+        // 2.5.7 (HC-5): any other frame past the deadline on an unsequenced
+        // link is not handled
+        return;
+    }
     if cmd == CMD_BOT_RETIRE {
         // Empty payload: handled before the payload dispatch below.
         retire(state);
@@ -3924,11 +4648,20 @@ fn process_packet(state: &mut BotState, body: &[u8]) {
         }
         return;
     }
+    if plain.len() == 5 && cmd == CMD_NET_HELD {
+        // Empty payload is the hold-lifted word; the generic path skips empty
+        // frames (review HC-4).
+        if u32::from_be_bytes([plain[1], plain[2], plain[3], plain[4]]) == 0 {
+            drop(plain);
+            handle_response(state, cmd, "");
+        }
+        return;
+    }
     if plain.len() <= 5 {
         return;
     }
     let payload_len = u32::from_be_bytes([plain[1], plain[2], plain[3], plain[4]]) as usize;
-    if payload_len == 0 || payload_len > plain.len() - 5 || payload_len > i32::MAX as usize {
+    if payload_len == 0 || payload_len > plain.len() - 5 {
         return;
     }
     if cmd == CMD_CONFIG_DATA || cmd == CMD_CONFIG_DELTA {
@@ -3968,24 +4701,31 @@ fn handle_challenge(state: &mut BotState, body: &[u8]) {
         disconnect(state);
         return;
     }
-    let mut transcript = Vec::with_capacity(19 + state.bot_uuid.len() + 1 + 64);
-    transcript.extend_from_slice(b"irchub-hub-auth-v2|");
-    transcript.extend_from_slice(state.bot_uuid.as_bytes());
-    transcript.push(b'|');
-    transcript.extend_from_slice(challenge);
-    transcript.extend_from_slice(&hub_eph_pub);
+    // 2.5.7 (HC-1): after our v2 frame the hub signs "irchub-hub-auth-v3|"
+    // ending with our nonce; a pinned hub whose signature does not cover our
+    // nonce fails: no downgrade.
+    let mut nonce_copy = Zeroizing::new([0u8; BOT_AUTH_NONCE_LEN]);
+    nonce_copy.copy_from_slice(state.hub_auth_nonce.get());
+    let nonce = state.hub_auth_v2.then_some(&*nonce_copy);
+    let transcript = hub_auth_transcript(&state.bot_uuid, challenge, &hub_eph_pub, nonce);
     if !crypto::ed25519_verify(&state.hub_remote_ed_pub, &transcript, hub_sig) {
         logm!(
             state,
             L_INFO,
-            "[HUB] v2 hub signature INVALID — possible MITM. Disconnecting.\n"
+            "[HUB] hub {} signature INVALID{} — possible MITM. Disconnecting.\n",
+            state.current_hub,
+            if state.hub_auth_v2 {
+                " (it does not cover our nonce)"
+            } else {
+                ""
+            }
         );
         disconnect(state);
         return;
     }
     logm!(state, L_INFO, "[HUB] v2 hub signature verified.\n");
 
-    let Some(session_key) = derive_session_key(state, &hub_eph_pub, challenge) else {
+    let Some(session_key) = derive_session_key(state, &hub_eph_pub, challenge, nonce) else {
         logm!(state, L_INFO, "[HUB] Failed to derive session key\n");
         disconnect(state);
         return;
@@ -3993,7 +4733,10 @@ fn handle_challenge(state: &mut BotState, body: &[u8]) {
     state.hub_session_key.set(&session_key);
     drop(session_key);
 
-    let Some(sig) = sign_challenge(state, challenge, &hub_eph_pub) else {
+    let sig = sign_challenge(state, challenge, &hub_eph_pub, nonce);
+    hub_auth_nonce_wipe(state); // key derived and answer signed: done with it
+    drop(nonce_copy);
+    let Some(sig) = sig else {
         logm!(state, L_INFO, "[HUB] Failed to sign challenge\n");
         disconnect(state);
         return;
@@ -4129,12 +4872,34 @@ fn handle_ack(state: &mut BotState, body: &[u8]) {
     state.hub_auth_state = HubAuthState::Complete;
     state.last_hub_activity = t;
     state.hub_connect_time = t;
-    state.hub_rounds_failed = 0;
     state.hub_tried = 0;
+    // 2.5.7 (HC-1): a legacy link keeps the legacy frame for this hub until
+    // a restart.
+    if let Some(ix) = state
+        .hub_dial_idx
+        .filter(|&i| i < state.hubs.len() && i < MAX_HUBS)
+    {
+        state.hubs[ix].auth_mode = if state.hub_auth_v2 {
+            HubAuthMode::V2
+        } else {
+            HubAuthMode::Legacy
+        };
+    }
+    // a 2.5.7 hub reads CMD_BOT_FLOOD (BF-3)
+    state.flood.hub_link_v2 = state.hub_auth_v2;
     // Phase 4: a new hub link — bump the persisted link-order counter before
     // the first presence carries it.
     link_ord_bump(state);
-    logm!(state, L_INFO, "[HUB] Authenticated (Curve25519 v2)!\n");
+    logm!(
+        state,
+        L_INFO,
+        "[HUB] Authenticated (Curve25519 v2{})!\n",
+        if state.hub_auth_v2 {
+            ", bot nonce"
+        } else {
+            ", legacy handshake"
+        }
+    );
     // Review 6: first frame on the link; a 2.5.1 hub ignores it.
     send_frame(state, CMD_LINK_SEQ, b"offer");
     push_config(state);
@@ -4145,6 +4910,8 @@ fn handle_ack(state: &mut BotState, body: &[u8]) {
     report_upgrade_result(state);
     // Activity reports held while the hub was unreachable.
     send_activity(state);
+    rekey_login_ok(state); // 2.5.7 (CM-4): a pending rekey settles here
+    crate::botflood::report_all(state); // BF-3: the hub's copy of our ignores
     if state.admin_delta_pending {
         // After the config push, so the hub already knows our v|.
         logm!(
@@ -4160,25 +4927,245 @@ fn handle_ack(state: &mut BotState, body: &[u8]) {
 mod tests {
     use super::*;
 
+    /// A state holding a current key and a pending rekey; `retired` keeps
+    /// config writes off the disk.
+    fn rekey_state() -> BotState {
+        let mut st = BotState::for_test();
+        st.retired = true;
+        let (cur, _) = crypto::generate_combined_keypair().unwrap();
+        st.hub_key_raw.set(&cur);
+        crate::state::key_b64_set(&mut st.hub_key, &cur);
+        assert!(self_pub_refresh(&mut st));
+        let (new, _) = crypto::generate_combined_keypair().unwrap();
+        crate::state::key_b64_set(&mut st.hub_key_pending, &new);
+        st.hub_key_pending_raw.set(&new);
+        assert!(rekey_pub_set(&mut st));
+        st
+    }
+
+    /// CM-4: only an answer naming the pending key's public half counts;
+    /// "ok" makes it the key, "no" wipes it and keeps the current key.
+    #[test]
+    fn rekey_ack_promotes_or_withdraws() {
+        let mut st = rekey_state();
+        let pending = *st.hub_key_pending_raw.get();
+        let cur = *st.hub_key_raw.get();
+        rekey_ack(&mut st, "ok|AAAA");
+        assert!(
+            !st.hub_key_pending.as_str().is_empty(),
+            "another key's answer is ignored"
+        );
+        let p = st.rekey_pub.clone();
+        rekey_ack(&mut st, &format!("ok|{p}"));
+        assert!(st.hub_key_pending.as_str().is_empty() && st.hub_key_pending_raw.is_zero());
+        assert_eq!(st.hub_key_raw.get(), &pending);
+        assert_eq!(
+            st.self_pub,
+            crypto::combined_pub_from_priv(&pending),
+            "self_pub follows the new key"
+        );
+
+        let mut st = rekey_state();
+        let cur2 = *st.hub_key_raw.get();
+        let p = st.rekey_pub.clone();
+        rekey_ack(&mut st, &format!("no|{p}"));
+        assert!(st.hub_key_pending.as_str().is_empty());
+        assert_eq!(st.hub_key_raw.get(), &cur2);
+        assert_ne!(cur, pending);
+    }
+
+    /// CM-4: a refused login while a rekey is pending tries the pending key
+    /// once (on the same hub), then goes back to the current key; the login
+    /// key follows the flag.
+    #[test]
+    fn rekey_refused_login_tries_pending_once() {
+        let mut st = rekey_state();
+        let (cur_ed, _) = bot_key_decode(&mut st).unwrap();
+        rekey_login_refused(&mut st);
+        assert!(st.rekey_use_pending && !st.rekey_pending_tried);
+        let (ed, _) = hub_auth_key_decode(&mut st).unwrap();
+        assert_eq!(ed.as_ref(), &st.hub_key_pending_raw.get()[..32]);
+        rekey_login_refused(&mut st);
+        assert!(!st.rekey_use_pending && st.rekey_pending_tried);
+        let (ed, _) = hub_auth_key_decode(&mut st).unwrap();
+        assert_eq!(ed.as_ref(), cur_ed.as_ref());
+        rekey_login_refused(&mut st); // no third try
+        assert!(!st.rekey_use_pending);
+        assert!(
+            !st.hub_key_pending.as_str().is_empty(),
+            "kept for the operator"
+        );
+    }
+
+    /// RHC-D3: an answer signed in the read that brings the close was never
+    /// seen by the hub, so that close is not a refusal; a close after an
+    /// earlier-read answer, or before any answer, still is.
+    #[test]
+    fn eof_refusal_rule() {
+        assert!(
+            eof_is_refusal(true, false, false),
+            "closed before any answer"
+        );
+        assert!(eof_is_refusal(true, true, true), "closed after our answer");
+        assert!(
+            !eof_is_refusal(true, false, true),
+            "challenge and FIN in one read"
+        );
+        assert!(!eof_is_refusal(false, true, true), "partial frame left");
+    }
+
+    /// CM-4: no answer within REKEY_ACK_WAIT drops the link.
+    #[test]
+    fn rekey_ack_wait() {
+        let mut st = rekey_state();
+        st.rekey_sent_at = 1000;
+        assert!(!rekey_ack_overdue(&mut st, 1000 + REKEY_ACK_WAIT - 1));
+        assert!(rekey_ack_overdue(&mut st, 1000 + REKEY_ACK_WAIT));
+        assert_eq!(st.rekey_sent_at, 0);
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn seq(start: u8) -> [u8; 32] {
+        std::array::from_fn(|i| start + i as u8)
+    }
+
+    /// 2.5.7 (HC-1) vectors printed by the C trees' own crypto
+    /// (review1213/proto-tests/vectors.c over irchub hub_crypto.c, the
+    /// transcripts built as proto/ircbot hub_client.c builds them).
+    #[test]
+    fn handshake_v2_vectors_match_c() {
+        const UUID: &str = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0";
+        let mut bot_priv = [0u8; HUB_KEY_RAW_LEN];
+        bot_priv[..32].copy_from_slice(&seq(0x01));
+        bot_priv[32..].copy_from_slice(&seq(0x21));
+        let bot_pub = crypto::combined_pub_from_priv(&bot_priv);
+        assert_eq!(
+            bot_pub.to_vec(),
+            unhex(
+                "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad0496645869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b"
+            )
+        );
+        let mut hub_priv = [0u8; HUB_KEY_RAW_LEN];
+        hub_priv[..32].copy_from_slice(&seq(0xa1));
+        hub_priv[32..].copy_from_slice(&seq(0x41));
+        let hub_pub = crypto::combined_pub_from_priv(&hub_priv);
+        let mut eph = [0u8; 32];
+        eph.copy_from_slice(&hub_pub[32..]);
+        assert_eq!(
+            eph.to_vec(),
+            unhex("64b101b1d0be5a8704bd078f9895001fc03e8e9f9522f188dd128d9846d48466")
+        );
+        let (challenge, nonce) = (seq(0x61), seq(0x81));
+        let x_priv: [u8; 32] = seq(0x21);
+        let shared = crypto::x25519_derive(&x_priv, &eph).unwrap();
+        assert_eq!(
+            shared.to_vec(),
+            unhex("b6ddcb217f2edb78fe01f0d967925f1e3fda132789e4566ddc2abcd3e2fd9526")
+        );
+        let mut hub_ed = [0u8; 32];
+        hub_ed.copy_from_slice(&hub_pub[..32]);
+        for (n, ht, hs, bt, bs, key) in [
+            (
+                None,
+                "6972636875622d6875622d617574682d76327c30663165326433632d346235612d343936382d383737362d6135623463336432653166307c6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8064b101b1d0be5a8704bd078f9895001fc03e8e9f9522f188dd128d9846d48466",
+                "c8d3fdabad8b136b8fef07ce2a305bc3cbf18ada63af19c2be32b176e9e3dc16d30a626ee7d6a61ca9ce5eff953a7dc817bb3d0fc61def9b0bd4130b30ed6403",
+                "6972636875622d626f742d6368616c6c656e67652d76317c30663165326433632d346235612d343936382d383737362d6135623463336432653166307c64b101b1d0be5a8704bd078f9895001fc03e8e9f9522f188dd128d9846d484666162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80",
+                "55a6a141be99146a28e55d19b9c208a563450ddde95a8d6a15186c59388ac7f2c09d0605f55cc59421beb1773db6b965bb8e83a5fc6322cb2f766224fd1d9c09",
+                "941543afa706f80b99969551fe2b18e48c8d567e923a7f1fdd7677eaa6a35ae1",
+            ),
+            (
+                Some(&nonce),
+                "6972636875622d6875622d617574682d76337c30663165326433632d346235612d343936382d383737362d6135623463336432653166307c6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8064b101b1d0be5a8704bd078f9895001fc03e8e9f9522f188dd128d9846d484668182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0",
+                "a0840fe3cd7e9c9ea7c59e5b73c65be649ce1dfde752b26e0ba6f41d5480206288962165f05d727bda1b1b3848070f8b075d402e3534cb1d13d27765b7ad9708",
+                "6972636875622d626f742d6368616c6c656e67652d76327c30663165326433632d346235612d343936382d383737362d6135623463336432653166307c64b101b1d0be5a8704bd078f9895001fc03e8e9f9522f188dd128d9846d484666162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0",
+                "9af832970fab8dfc036354ef6250775a3c309970ef350ed789832a2bcf95a3784bad86c29ef5bb37344849bd255984fae48ec7f81e90bb5ad195dcfab7fb170f",
+                "af5d16f52cb1242dac3c71aa853fcc771e7df5d74309e69b10a0664149dffcbd",
+            ),
+        ] {
+            let t = hub_auth_transcript(UUID, &challenge, &eph, n);
+            assert_eq!(t, unhex(ht));
+            assert!(crypto::ed25519_verify(&hub_ed, &t, &unhex(hs)));
+            let b = bot_challenge_transcript(UUID, &eph, &challenge, n);
+            assert_eq!(*b, unhex(bt));
+            assert_eq!(crypto::ed25519_sign(&seq(0x01), &b).to_vec(), unhex(bs));
+            let k = session_kdf(shared.as_ref(), &challenge, n, UUID).unwrap();
+            assert_eq!(k.to_vec(), unhex(key));
+        }
+        // the legacy signature never verifies as the v2 one (no downgrade)
+        let t2 = hub_auth_transcript(UUID, &challenge, &eph, Some(&nonce));
+        assert!(!crypto::ed25519_verify(
+            &hub_ed,
+            &t2,
+            &unhex(
+                "c8d3fdabad8b136b8fef07ce2a305bc3cbf18ada63af19c2be32b176e9e3dc16d30a626ee7d6a61ca9ce5eff953a7dc817bb3d0fc61def9b0bd4130b30ed6403"
+            )
+        ));
+    }
+
+    #[test]
+    fn link_seq_deadline() {
+        // not authenticated / no stamp: never
+        assert!(!link_seq_late(false, 100, false, false, 1000));
+        assert!(!link_seq_late(true, 0, false, false, 1000));
+        // sequenced both ways: never
+        assert!(!link_seq_late(true, 100, true, true, 1000));
+        // before the deadline: legal
+        assert!(!link_seq_late(
+            true,
+            100,
+            false,
+            false,
+            100 + LINK_SEQ_DEADLINE - 1
+        ));
+        // at it, either half missing: late
+        assert!(link_seq_late(
+            true,
+            100,
+            false,
+            false,
+            100 + LINK_SEQ_DEADLINE
+        ));
+        assert!(link_seq_late(
+            true,
+            100,
+            true,
+            false,
+            100 + LINK_SEQ_DEADLINE
+        ));
+        assert!(link_seq_late(true, 100, false, true, 200));
+    }
+
     #[test]
     fn hub_chan_formats() {
-        assert_eq!(
-            parse_hub_chan("#a|k|64|add|5"),
-            Some(("#a".into(), "k".into(), 64, "add".into(), 5))
-        );
-        assert_eq!(
-            parse_hub_chan("#a||128|del|6"),
-            Some(("#a".into(), String::new(), 128, "del".into(), 6))
-        );
-        assert_eq!(
-            parse_hub_chan("#a|k|add|7"),
-            Some(("#a".into(), "k".into(), 0, "add".into(), 7))
-        );
-        assert_eq!(
-            parse_hub_chan("#a||add|8"),
-            Some(("#a".into(), String::new(), 0, "add".into(), 8))
-        );
-        assert_eq!(parse_hub_chan("#a"), None);
+        fn p(d: &str) -> Option<(String, String, u32, String, i64)> {
+            parse_hub_chan(d).map(|(c, k, m, o, t)| (c, k.to_string(), m, o.to_string(), t))
+        }
+        let k = |s: &str| s.to_string();
+        // the forms the hubs write
+        assert_eq!(p("#a|k|64|add|5"), Some((k("#a"), k("k"), 64, k("add"), 5)));
+        assert_eq!(p("#a||128|del|6"), Some((k("#a"), k(""), 128, k("del"), 6)));
+        assert_eq!(p("#a||del|8"), Some((k("#a"), k(""), 0, k("del"), 8)));
+        assert_eq!(p("#a|k|add|7"), Some((k("#a"), k("k"), 0, k("add"), 7)));
+        assert_eq!(p("#a|k|0|add|9\r"), Some((k("#a"), k("k"), 0, k("add"), 9)));
+        // RHC-C1: held to HC-14 (exact op, strict stamps), else skipped
+        assert_eq!(p("#a"), None);
+        assert_eq!(p("#a|k|add"), None); // no stamp
+        assert_eq!(p("#a|k|0|bogus|5"), None);
+        assert_eq!(p("#a|k|0|ADD|5"), None);
+        assert_eq!(p("#a|k|x|add|5"), None);
+        assert_eq!(p("#a|k|0|add|-5"), None);
+        assert_eq!(p("#a|k|0|add|5x"), None);
+        assert_eq!(p("#a|k|0|add|"), None);
+        assert_eq!(p("#a|k|0|add|5|x"), None);
+        assert_eq!(p("|k|0|add|5"), None);
+        assert_eq!(p(&format!("#a|{}|0|add|5", "k".repeat(31))), None);
+        assert_eq!(p(&format!("#{}|k|0|add|5", "a".repeat(64))), None);
     }
 
     /// The held upgrade "ok": ready only when IRC is back and every channel
@@ -4196,10 +5183,8 @@ mod tests {
             ops_ready(true, &want, &[("#a", true, true), ("#b", true, false)]),
             Err("back; not re-opped in #B".into())
         );
-        assert_eq!(
-            ops_ready(true, &want, &[("#A", true, true)]),
-            Err("back; not re-opped in #B".into())
-        );
+        // #B is no longer configured: not waited for (C upgrade_ops_back)
+        assert_eq!(ops_ready(true, &want, &[("#A", true, true)]), Ok(()));
         assert_eq!(
             ops_ready(
                 true,

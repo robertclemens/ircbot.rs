@@ -9,7 +9,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::consts::*;
-use crate::cstr::{eq_ic, now, strtoll, trunc};
+use crate::cstr::{eq_ic, now, trunc};
 use crate::pool_rec::{
     self, POOL_DEFAULT_NET, POOL_S_LINE_MAX, POOL_UUID_LEN, PoolNet, PoolSrv, PoolState,
 };
@@ -37,11 +37,89 @@ fn split_ts(data: &str, cap: usize) -> Option<(&str, i64)> {
         return None;
     }
     let tail = &data[bar + 1..];
-    let (v, used) = strtoll(tail);
-    if used == 0 || used != tail.len() || v < 0 {
+    // digits only (no sign, no leading space) and no overflow (PL-5)
+    if tail.is_empty() || !tail.bytes().all(|c| c.is_ascii_digit()) {
         return None;
     }
+    let v: i64 = tail.parse().ok()?;
     Some((&data[..bar], v))
+}
+
+/// I| / U| (2.5.7 PL-2, HP-1): computed by this link's hub, kept in memory
+/// only (never in the .cnf: config::write has no line for them).  An I| that
+/// changes is logged; the proof ([`netproof_ok`]) reads it.  C
+/// `pool_ingest_volatile`.
+pub fn ingest_volatile(state: &mut BotState, tag: u8, data: &str) -> bool {
+    let Some((value, _ts)) = split_ts(data, pool_rec::POOL_I_LINE_MAX) else {
+        return false;
+    };
+    if tag == b'U' {
+        let Some(u) = pool_rec::unplaced_parse(value) else {
+            return false;
+        };
+        state.pool_unplaced = u;
+        state.pool_unplaced_known = true;
+        return true;
+    }
+    if tag != b'I' {
+        return false;
+    }
+    let Some(a) = pool_rec::addr_parse(value) else {
+        return false;
+    };
+    let same = state.hub_addr_known && a == state.hub_addr;
+    state.hub_addr = a;
+    state.hub_addr_known = true;
+    if !same {
+        let txt = addr_text(&state.hub_addr);
+        logm!(
+            state,
+            L_INFO,
+            "[POOL] The hub knows me at {}: a network proof must see one of these\n",
+            txt
+        );
+    }
+    true
+}
+
+/// An I| as log text: "<ip> (<name>), IRC source <src|none> (<name>)", then
+/// ", hub public ip <pub> (<name>)" when the hub offers it (PL-2).
+pub fn addr_text(a: &pool_rec::PoolAddr) -> String {
+    let paren = |n: &str| {
+        if n.is_empty() {
+            String::new()
+        } else {
+            format!(" ({n})")
+        }
+    };
+    let mut t = format!(
+        "{}{}, IRC source {}{}",
+        a.ip,
+        paren(&a.ip_name),
+        if a.src.is_empty() { "none" } else { &a.src },
+        paren(&a.src_name)
+    );
+    // PL-2: a private hub link also offers the hub's public ip
+    if !a.pub_ip.is_empty() {
+        t.push_str(&format!(
+            ", hub public ip {}{}",
+            a.pub_ip,
+            paren(&a.pub_name)
+        ));
+    }
+    t
+}
+
+/// Why an empty order is empty, for the log (2.5.7 HP-1; U|, else legacy).
+pub fn order_empty_why(state: &BotState) -> &'static str {
+    if !state.pool_unplaced_known {
+        return "unplaced, no server has room under maxperhost";
+    }
+    if state.pool_unplaced {
+        "unplaced (no server under maxperhost)"
+    } else {
+        "waiting for a seat (every server of my order is at maxperhost for this host for now)"
+    }
 }
 
 /// Store one N|, S| or R| line's data ("<value>|<ts>"); false if malformed.
@@ -159,18 +237,14 @@ fn ranked(state: &BotState) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, e)| entry_eligible(e))
-        .filter(|(_, e)| !state.pool_order_known || state.pool_order.ids.contains(&e.s.uuid))
-        .map(|(i, e)| {
-            let at = if state.pool_order_known {
-                state.pool_order.ids.iter().position(|id| *id == e.s.uuid)
+        .filter_map(|(i, e)| {
+            let score = if state.pool_order_known {
+                let at = state.pool_order.ids.iter().position(|id| *id == e.s.uuid)?;
+                u64::MAX - at as u64
             } else {
-                None
+                hrw(&state.bot_uuid, &e.s.uuid) >> 1
             };
-            let score = match at {
-                Some(k) => u64::MAX - k as u64,
-                None => hrw(&state.bot_uuid, &e.s.uuid) >> 1,
-            };
-            (i, score)
+            Some((i, score))
         })
         .collect();
     r.sort_by(|x, y| {
@@ -213,8 +287,8 @@ fn slot_same(
 fn rebuild_idle_text(state: &BotState) -> String {
     if state.pool_known && state.pool_order_known && state.pool_order.ids.is_empty() {
         format!(
-            "[POOL] Network {POOL_DEFAULT_NET}: unplaced -- every server has maxperhost bots \
-             from this host; off IRC until the hubs give an order\n"
+            "[POOL] Network {POOL_DEFAULT_NET}: {}; off IRC until the hubs give an order\n",
+            order_empty_why(state)
         )
     } else {
         idle_text(state)
@@ -229,8 +303,6 @@ fn idle_text(state: &BotState) -> String {
     }
 }
 
-/// Rebuild server_list from the pool or the local list, keeping holds and
-/// the live slot; logs once when a hub-managed bot has nothing to dial.
 /// A hub-managed bot that has never held a pool entry (a standalone bot just
 /// given +hub, a hand-made .cnf): it dials its own s| list until a hub sends
 /// S| lines, so a hub it cannot reach never keeps it off IRC (pool plan Q2).
@@ -240,6 +312,8 @@ pub fn local_fallback(state: &BotState) -> bool {
     !state.hubs.is_empty() && state.pool.is_empty() && !state.local_servers.is_empty()
 }
 
+/// Rebuild server_list from the pool or the local list, keeping holds and
+/// the live slot; logs once when a hub-managed bot has nothing to dial.
 pub fn servers_rebuild(state: &mut BotState) {
     // Old slots, to carry holds and the live link over.
     let old_dial = std::mem::take(&mut state.server_list);
@@ -254,7 +328,7 @@ pub fn servers_rebuild(state: &mut BotState) {
         || state.irc.is_some()
         || crate::irc_client::dialing(state)
     {
-        state.irc_server_idx
+        state.irc_server_idx.filter(|&i| i < old_n)
     } else {
         None
     };
@@ -568,7 +642,6 @@ pub fn after_hub_config(state: &mut BotState) {
 
 /// The last hub was removed: the usable pool becomes the local s| list.
 pub fn go_hubless(state: &mut BotState) {
-    let r = ranked(state);
     if state.pool.is_empty() {
         // Never got a pool (an emptied one keeps its tombstones): the local
         // list is all it has.
@@ -576,6 +649,12 @@ pub fn go_hubless(state: &mut BotState) {
         servers_rebuild(state);
         return;
     }
+    // PL-1: hubless, the hubs' R| order is void (an unplaced bot's is empty, a
+    // placed one's leaves out servers it may use): drop it, so every eligible
+    // entry is ranked by HRW, and none is persisted to the .cnf.
+    state.pool_order_known = false;
+    state.pool_order = Default::default();
+    let r = ranked(state);
     state.local_servers.clear();
     // The server it is on first, then this bot's HRW order.
     let live = match state.irc_server_idx {
@@ -614,8 +693,27 @@ pub fn go_hubless(state: &mut BotState) {
 
 // ---- +server / -server ---------------------------------------------------
 
+/// Two typed servers are one when host (case, one trailing dot) and port
+/// agree: `host`, `host:6667` and `HOST.:6667` are the same entry (review
+/// PL-3).  Anything that does not parse falls back to a plain case-insensitive
+/// compare.  C `pool_local_same`.
+pub fn local_same(a: &str, b: &str) -> bool {
+    let (Some((mut ha, pa)), Some((mut hb, pb))) =
+        (pool_rec::hostport_parse(a), pool_rec::hostport_parse(b))
+    else {
+        return eq_ic(a, b);
+    };
+    if ha.len() > 1 && ha.ends_with('.') {
+        ha.pop();
+    }
+    if hb.len() > 1 && hb.ends_with('.') {
+        hb.pop();
+    }
+    pa == pb && eq_ic(&ha, &hb)
+}
+
 fn local_find(state: &BotState, hostport: &str) -> bool {
-    state.local_servers.iter().any(|s| eq_ic(s, hostport))
+    state.local_servers.iter().any(|s| local_same(s, hostport))
 }
 
 /// A pool push from this bot: refused under opt h (the hub refuses it too).
@@ -702,7 +800,7 @@ pub fn servers_add(state: &mut BotState, hostport: &str) -> Result<(), String> {
 /// hub's pool (hub-managed).
 pub fn servers_del(state: &mut BotState, what: &str) -> Result<(), String> {
     if state.hubs.is_empty() {
-        let Some(i) = state.local_servers.iter().position(|s| eq_ic(s, what)) else {
+        let Some(i) = state.local_servers.iter().position(|s| local_same(s, what)) else {
             return Err(format!("server '{what}' not found"));
         };
         state.local_servers.remove(i);
@@ -803,7 +901,8 @@ fn server_name_ok(s: &str) -> bool {
 // ---- the link proof --------------------------------------------------------
 // The server says another NETWORK=, but it may be ours misconfigured.  Ask
 // the server which trusted bots it can see (ISON); up to NETPROOF_PEERS of
-// them get a sealed ~B2 NETPROBE <nonce> over IRC.  A peer on a verified
+// them get a sealed ~B2 NETPROBE <nonce> <our nick> (over the hub relay, else
+// IRC; 2.5.6 peers take it over IRC only).  A peer on a verified
 // server WHOISes us and answers NETPROBE-OK <nonce> <server it sees us on>:
 // our own server name there proves the two servers are one network (a relay
 // bridge can forward messages, but our client is in no WHOIS on a network it
@@ -831,6 +930,7 @@ fn netproof_start(state: &mut BotState) -> bool {
         return false;
     }
     state.netproof_nonce = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    state.netproof_ison_done = false;
     state.net_check = 3;
     state.netproof_deadline = now() + NETPROOF_WAIT;
     let srv = if state.actual_server_name.is_empty() {
@@ -853,7 +953,9 @@ fn netproof_start(state: &mut BotState) -> bool {
 
 /// 303 RPL_ISON while proving: the trusted bots this server sees.
 pub fn netproof_ison(state: &mut BotState, nicks: &str) {
-    if state.net_check != 3 {
+    // first 303 of this proof only: a server repeating 303 cannot make our
+    // peers flood WHOIS and NETPROBE-OK (review 2026-12-17 RPL-1)
+    if state.net_check != 3 || std::mem::replace(&mut state.netproof_ison_done, true) {
         return;
     }
     let nonce = state.netproof_nonce.clone();
@@ -865,7 +967,22 @@ pub fn netproof_ison(state: &mut BotState, nicks: &str) {
         if crate::cstr::irc_eq(n, &state.current_nick) {
             continue;
         }
-        crate::bot_comms::send_command_irc(state, n, &format!("NETPROBE {nonce}"));
+        // only a bot with a key is sent to (the send drops the rest silently):
+        // count a probe only when one goes out (PL-4)
+        let keyed = crate::auth::trusted_bot_by_nick(state, n)
+            .map(|i| &state.trusted_bots[i])
+            .is_some_and(|tb| tb.has_pub && !tb.uuid.is_empty());
+        if !keyed {
+            continue;
+        }
+        // 2.5.7: over the hub relay when the peer is on a hub (else
+        // PRIVMSG).  Our mask here is not on the mesh yet -- held until this
+        // server passes (2.5.5 F1) -- so a PRIVMSG from it is dropped as from
+        // a stranger after any mask change.  The relay names us by uuid; our
+        // nick goes along for the WHOIS, which is the proof (its server and,
+        // PL-2, the host the hub knows for us).
+        let me = state.current_nick.clone();
+        crate::bot_comms::send_command(state, n, &format!("NETPROBE {nonce} {me}"));
         sent += 1;
     }
     if sent == 0 {
@@ -898,14 +1015,28 @@ pub fn netproof_probe(state: &mut BotState, from_nick: &str, nonce: &str) {
     if !nonce_ok(nonce) || state.net_check != 2 || !netcheck_ok_here(state) {
         return;
     }
+    // an overlong nick is refused, not cut: the WHOIS goes to the full nick
+    // and a cut one would never match its 311/312 (RPL-8)
+    if from_nick.len() >= MAX_NICK {
+        return;
+    }
     let t = now();
     state.netprobe_pend.retain(|(_, _, until, _)| t <= *until);
+    // one pending probe per prober and per nonce: a repeat is not answered
+    // again (RPL-1)
+    if state
+        .netprobe_pend
+        .iter()
+        .any(|(n, p, _, _)| crate::cstr::irc_eq(p, from_nick) || n == nonce)
+    {
+        return;
+    }
     if state.netprobe_pend.len() >= NETPROOF_PEND {
         return; // busy: the prober asks others too
     }
     state.netprobe_pend.push((
         nonce.to_string(),
-        crate::cstr::trunc_string(from_nick, MAX_NICK),
+        from_nick.to_string(),
         t + NETPROOF_WAIT,
         String::new(),
     ));
@@ -957,6 +1088,40 @@ pub fn netproof_whois_server(state: &mut BotState, nick: &str, server: &str) {
     }
 }
 
+/// The host part of a NETPROBE-OK "seen" (after its last '@'), or None.
+fn seen_host_part(seen: Option<&str>) -> Option<&str> {
+    seen.and_then(|s| s.rfind('@').map(|at| &s[at + 1..]))
+}
+
+/// That host, bounded: None when there is none, it is too long, or it is '?'
+/// (the peer saw no 311).  Its shape is addr_host_matches' to judge (an IP
+/// literal or a DNS name, anything else never matches).
+fn seen_host(seen: Option<&str>) -> Option<&str> {
+    let h = seen_host_part(seen)?;
+    (!h.is_empty() && h.len() <= pool_rec::POOL_DNS_NAME_MAX && h != "?").then_some(h)
+}
+
+/// An IRC-supplied text for the log: printable ASCII only, cut to 63 bytes
+/// (the C 64-byte buffer).
+fn log_safe(input: Option<&str>) -> String {
+    let out: String = input
+        .unwrap_or("?")
+        .bytes()
+        .take(63)
+        .map(|c| if c > 0x20 && c < 0x7f { c as char } else { '?' })
+        .collect();
+    if out.is_empty() { "?".to_string() } else { out }
+}
+
+/// The vhost when it is an IP literal ("" otherwise).
+fn vhost_ip(state: &BotState) -> &str {
+    if pool_rec::ip_ok(&state.vhost) {
+        &state.vhost
+    } else {
+        ""
+    }
+}
+
 /// A peer's answer: our own server, seen from a verified one, is the proof.
 pub fn netproof_ok(
     state: &mut BotState,
@@ -988,6 +1153,37 @@ pub fn netproof_ok(
             );
             return;
         }
+    }
+    // 2.5.7 PL-2: a rogue server can take our server's name (004), so the
+    // peer must also see us at an address our hub learned outside IRC.  A
+    // mismatch, a '?' or a cloak is no proof: the deadline holds us off.
+    if state.hub_addr_known {
+        let ok = seen_host(seen)
+            .is_some_and(|h| pool_rec::addr_host_matches(&state.hub_addr, vhost_ip(state), h));
+        if !ok {
+            let shown = log_safe(seen_host_part(seen));
+            let txt = addr_text(&state.hub_addr);
+            let vh = vhost_ip(state).to_string();
+            logm!(
+                state,
+                L_INFO,
+                "[POOL] WARNING: {} sees me as host {}, which matches none of the addresses my \
+                 hub knows for me ({}{}{}): no proof\n",
+                by,
+                shown,
+                txt,
+                if vh.is_empty() { "" } else { ", vhost " },
+                vh
+            );
+            return;
+        }
+    } else if !state.hub_addr_legacy_noted {
+        state.hub_addr_legacy_noted = true;
+        logm!(
+            state,
+            L_INFO,
+            "[POOL] No hub address yet: network proof uses the server name only\n"
+        );
     }
     state.net_check = 2;
     state.netproof_nonce.clear();
@@ -1278,11 +1474,12 @@ pub fn log_order(state: &mut BotState) {
     let o = &state.pool_order;
     if o.ids.is_empty() {
         let generation = o.generation;
+        let why = order_empty_why(state);
         logm!(
             state,
             L_INFO,
-            "[POOL] Server order from the hub: unplaced, no server has room under maxperhost \
-             (gen {:08x})\n",
+            "[POOL] Server order from the hub: {} (gen {:08x})\n",
+            why,
             generation
         );
         return;
@@ -1307,8 +1504,6 @@ pub fn log_order(state: &mut BotState) {
     );
 }
 
-/// CMD_BOT_MOVE (`server rebalance force`): onto the order's first server
-/// (QUIT + redial); false when already there or there is no order.
 /// bot move <bot> server <s>: go to that pool entry now (one bot, so no
 /// burst); the R| order may move it back at its next rebalance.  C
 /// `pool_move_to_entry`.
@@ -1347,6 +1542,8 @@ pub fn move_to_entry(state: &mut BotState, entry: &str) -> bool {
     true
 }
 
+/// CMD_BOT_MOVE (`server rebalance force`): onto the order's first server
+/// (QUIT + redial); false when already there or there is no order.
 pub fn move_to_first(state: &mut BotState) -> bool {
     if state.hubs.is_empty() || !state.pool_order_known || (state.status & S_CONNECTED) == 0 {
         return false;
@@ -1355,10 +1552,12 @@ pub fn move_to_first(state: &mut BotState) -> bool {
     // under maxperhost; a forced rebalance takes the bot off IRC until a new
     // order
     if state.pool_order.ids.is_empty() {
+        let why = order_empty_why(state);
         logm!(
             state,
             L_INFO,
-            "[POOL] Rebalance: unplaced under maxperhost, leaving IRC until a server has room\n"
+            "[POOL] Rebalance: {}, leaving IRC until a server has room\n",
+            why
         );
         ircf!(state, "QUIT :Leaving: server cap for this host\r\n");
         irc_client::disconnect(state);
@@ -1412,6 +1611,57 @@ mod tests {
             crate::consts::POOL_R_LINE_MAX_CFG,
             crate::pool_rec::POOL_R_LINE_MAX
         );
+        assert_eq!(
+            crate::consts::POOL_IU_LINES_MAX_CFG,
+            crate::pool_rec::POOL_IU_LINES_MAX
+        );
+    }
+
+    #[test]
+    fn seen_host_matching() {
+        let a = pool_rec::addr_parse("203.0.113.7|bot.example.net|2001:db8::7|-|-|-").unwrap();
+        let m = |seen: Option<&str>, vhost: &str| {
+            seen_host(seen).is_some_and(|h| pool_rec::addr_host_matches(&a, vhost, h))
+        };
+        assert!(m(Some("~bot@203.0.113.7"), ""));
+        assert!(m(Some("bot@::ffff:203.0.113.7"), "")); // IPv4-mapped
+        assert!(m(Some("bot@2001:DB8::7"), ""));
+        assert!(m(Some("bot@BOT.Example.Net"), "")); // case-insensitive name
+        assert!(m(Some("odd@ident@bot.example.net"), "")); // the last '@'
+        assert!(m(Some("bot@198.51.100.4"), "198.51.100.4")); // own vhost ip
+        assert!(!m(Some("bot@198.51.100.4"), ""));
+        assert!(!m(Some("?"), "")); // the peer saw no 311
+        assert!(!m(Some("bot@?"), ""));
+        assert!(!m(Some("bot@"), ""));
+        assert!(!m(Some("-"), ""));
+        assert!(!m(Some("bot@-"), ""));
+        assert!(!m(None, ""));
+        assert!(!m(Some("bot@user/robert"), "")); // a cloak
+        assert!(!m(Some("bot@rogue.example.org"), ""));
+        let long = format!("bot@{}.net", "a".repeat(250));
+        assert!(seen_host(Some(&long)).is_none());
+        assert_eq!(seen_host_part(Some("x@y")), Some("y"));
+        assert_eq!(log_safe(None), "?");
+        assert_eq!(log_safe(Some("")), "?");
+        assert_eq!(log_safe(Some("a b\x01c\u{e9}")), "a?b?c??");
+        assert_eq!(log_safe(Some(&"x".repeat(100))).len(), 63);
+        assert_eq!(
+            addr_text(&a),
+            "203.0.113.7 (bot.example.net), IRC source 2001:db8::7"
+        );
+        let b = pool_rec::addr_parse("203.0.113.7|-|-|-|-|-").unwrap();
+        assert_eq!(addr_text(&b), "203.0.113.7, IRC source none");
+        let p = pool_rec::addr_parse("192.168.1.5|-|-|-|198.51.100.3|nat.example.net").unwrap();
+        assert_eq!(
+            addr_text(&p),
+            "192.168.1.5, IRC source none, hub public ip 198.51.100.3 (nat.example.net)"
+        );
+        // a bot on the hub's LAN behind its NAT: IRC shows the public ip/name
+        let pm = |seen: &str| {
+            seen_host(Some(seen)).is_some_and(|h| pool_rec::addr_host_matches(&p, "", h))
+        };
+        assert!(pm("bot@198.51.100.3") && pm("bot@nat.example.net") && pm("bot@192.168.1.5"));
+        assert!(!pm("bot@198.51.100.4"));
     }
 
     fn srv(host: &str) -> String {
@@ -1504,5 +1754,9 @@ mod tests {
         assert!(split_ts("a|b|-1", 100).is_none());
         assert!(split_ts("a|b|1x", 100).is_none());
         assert!(split_ts("ab", 100).is_none());
+        assert!(split_ts("a|+5", 100).is_none());
+        assert!(split_ts("a| 5", 100).is_none());
+        assert!(split_ts("a|99999999999999999999", 100).is_none());
+        assert_eq!(split_ts("a|5", 100), Some(("a", 5)));
     }
 }

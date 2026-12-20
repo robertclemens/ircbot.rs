@@ -98,10 +98,10 @@ pub fn mark_used(state: &mut BotState, user: Option<usize>, mask_idx: Option<usi
 
 /// Drop a leading '~' from the ident of nick!ident@host: stored masks and
 /// live WHO results may differ in it.
-fn strip_ident_tilde(s: &str) -> String {
+fn strip_ident_tilde(s: &str) -> std::borrow::Cow<'_, str> {
     match s.find('!') {
-        Some(b) if s[b + 1..].starts_with('~') => format!("{}{}", &s[..=b], &s[b + 2..]),
-        _ => s.to_string(),
+        Some(b) if s[b + 1..].starts_with('~') => format!("{}{}", &s[..=b], &s[b + 2..]).into(),
+        _ => s.into(),
     }
 }
 
@@ -111,18 +111,23 @@ fn strip_ident_tilde(s: &str) -> String {
 /// it (2026-11-23: bots match exactly, users by their stored patterns).  C
 /// `auth_mask_equal`.
 pub fn mask_equal(a: &str, b: &str) -> bool {
-    let split = |m: &str| -> Option<(String, String, String)> {
-        let bang = m.find('!')?;
-        let at = bang + 1 + m[bang + 1..].find('@')?;
-        let (n, i, h) = (&m[..bang], &m[bang + 1..at], &m[at + 1..]);
-        (!n.is_empty() && !i.is_empty() && !h.is_empty()).then(|| (n.into(), i.into(), h.into()))
-    };
-    match (split(a), split(b)) {
-        (Some((an, ai, ah)), Some((bn, bi, bh))) => {
-            crate::cstr::irc_eq(&an, &bn) && ai == bi && ah.eq_ignore_ascii_case(&bh)
-        }
+    match (mask_split(a), mask_split(b)) {
+        (Some(a), Some(b)) => mask_parts_equal(a, b),
         _ => false,
     }
+}
+
+/// nick!ident@host as borrowed parts, none empty; None for any other shape.
+fn mask_split(m: &str) -> Option<(&str, &str, &str)> {
+    let bang = m.find('!')?;
+    let at = bang + 1 + m[bang + 1..].find('@')?;
+    let (n, i, h) = (&m[..bang], &m[bang + 1..at], &m[at + 1..]);
+    (!n.is_empty() && !i.is_empty() && !h.is_empty()).then_some((n, i, h))
+}
+
+/// [`mask_equal`] on parts already split.
+fn mask_parts_equal(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
+    crate::cstr::irc_eq(a.0, b.0) && a.1 == b.1 && a.2.eq_ignore_ascii_case(b.2)
 }
 
 /// Whether a stored trusted-bot mask stands for live mask `live`.  A
@@ -137,13 +142,21 @@ pub fn bot_mask_ok(state: &BotState, stored: &str, live: &str) -> bool {
 /// The stored trusted-bot entry for `user_host` (bot_mask_ok); an entry
 /// whose mask IS the host wins over an earlier pattern that also matches it
 /// (two bots on one host must not answer for each other).
+///
+/// Runs on every ~B2 line, so nothing is allocated: `user_host` is split
+/// once, and with the exact test already failed [`bot_mask_ok`] reduces to
+/// its pattern half (RAU-1; same result as C).
 pub fn trusted_bot_by_host(state: &BotState, user_host: &str) -> Option<usize> {
+    let live = mask_split(user_host);
+    let patterns = state.hubs.is_empty();
     let mut first = None;
     for (i, tb) in state.trusted_bots.iter().enumerate() {
-        if mask_equal(&tb.mask, user_host) {
+        if let Some(l) = live
+            && mask_split(&tb.mask).is_some_and(|m| mask_parts_equal(m, l))
+        {
             return Some(i);
         }
-        if first.is_none() && bot_mask_ok(state, &tb.mask, user_host) {
+        if first.is_none() && patterns && wildcard_match(&tb.mask, user_host) {
             first = Some(i);
         }
     }
@@ -220,7 +233,8 @@ pub fn trusted_bot_by_nick(state: &BotState, nick: &str) -> Option<usize> {
     state
         .trusted_bots
         .iter()
-        .position(|tb| crate::cstr::irc_eq(tb.nick(), nick))
+        // a mask pattern, not a nick (AU-1)
+        .position(|tb| !tb.nick().contains(['*', '?']) && crate::cstr::irc_eq(tb.nick(), nick))
 }
 
 pub fn is_trusted_bot(state: &BotState, user_host: &str) -> bool {
@@ -229,7 +243,7 @@ pub fn is_trusted_bot(state: &BotState, user_host: &str) -> bool {
 
 /// Index of the active user record (admin or oper) owning `uuid`; it need
 /// not hold a key.
-fn mask_has_active_user(state: &BotState, uuid: &str) -> Option<usize> {
+fn active_user_by_uuid(state: &BotState, uuid: &str) -> Option<usize> {
     state
         .user_records
         .iter()
@@ -241,7 +255,7 @@ fn mask_has_active_user(state: &BotState, uuid: &str) -> Option<usize> {
 /// the channels it is bound to, or everywhere with "*".  chan None =
 /// anywhere: an oper with any live binding.  C `user_counts_in`.
 fn user_counts_in(state: &BotState, uuid: &str, chan: Option<&str>) -> Option<usize> {
-    let ui = mask_has_active_user(state, uuid)?;
+    let ui = active_user_by_uuid(state, uuid)?;
     let u = &state.user_records[ui];
     let ok = u.typ == 'a'
         || match chan {
@@ -345,6 +359,7 @@ mod tests {
             ed_pub: [0; 32],
             ed_pub_set: false,
             pub64: None,
+            ..Default::default()
         });
         assert_eq!(
             super::trusted_bot_by_host(&st, "BOT6!~b@SHARED.host"),

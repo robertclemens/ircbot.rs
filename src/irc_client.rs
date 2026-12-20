@@ -42,6 +42,9 @@ pub struct IrcConn {
     pub token: mio::Token,
     pub tls: Option<Box<ClientConnection>>,
     rbuf: Vec<u8>,
+    /// After an overlong line was dropped: bytes are skipped up to the next
+    /// CRLF, so the tail of that line is never parsed as a fresh one (IC-3).
+    discarding: bool,
     wbuf: Vec<u8>,
     /// test-hooks only: keep what is queued instead of writing it, so a fuzz
     /// replay takes it all, in order (IrcConn::test_new sets it).
@@ -62,6 +65,7 @@ impl IrcConn {
             token,
             tls: None,
             rbuf: Vec::new(),
+            discarding: false,
             wbuf: Vec::new(),
             capture: true,
         }
@@ -169,7 +173,7 @@ impl IrcConn {
 /// Review 9: the server's certificate is checked (Mozilla's roots, the name
 /// it was dialled by) but never enforced: IRC networks run self-signed
 /// certificates, and a bot must not lose its server over one.  The outcome
-/// is recorded in LAST_VERIFY for dial_event, which logs it and keeps it for
+/// is recorded in LAST_VERIFY for tls_check_result, which logs it and keeps it for
 /// `status`.  The bot is single-threaded and runs one IRC handshake at a
 /// time, so one slot is enough.  The handshake signatures are still checked
 /// against the presented certificate.
@@ -252,7 +256,7 @@ fn tls_config() -> Option<Arc<ClientConfig>> {
         // build reads for the updater's HTTPS fetches.
         let _ = rustls_graviola::default_provider().install_default();
         let provider = Arc::new(rustls_graviola::default_provider());
-        let cfg = ClientConfig::builder_with_provider(provider.clone())
+        let mut cfg = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .ok()?
             .dangerous()
@@ -271,6 +275,10 @@ fn tls_config() -> Option<Arc<ClientConfig>> {
                 provider,
             }))
             .with_no_client_auth();
+        // No session resumption (TLS 1.3 tickets or TLS 1.2 ids/tickets): a
+        // resumed handshake skips verify_server_cert, so the link would show
+        // as unverified.  C never resumes; every handshake checks the cert.
+        cfg.resumption = rustls::client::Resumption::disabled();
         Some(Arc::new(cfg))
     })
     .clone()
@@ -460,7 +468,7 @@ fn refusal_backoff(base: i64, strikes: i32, cap: i64) -> i64 {
     s.min(cap)
 }
 
-pub fn fmt_secs(s: i64) -> String {
+fn fmt_secs(s: i64) -> String {
     if s >= 86400 {
         format!("{}d{}h", s / 86400, (s % 86400) / 3600)
     } else if s >= 3600 {
@@ -590,7 +598,13 @@ pub fn note_registered(state: &mut BotState) {
         let srv = state.server_list[idx].clone();
         logm!(state, L_INFO, "[BAN] {} accepted us; hold cleared.\n", srv);
     }
-    state.server_blocks[idx] = ServerBlock::default();
+    // Keep last_dial: the R| pace gap still counts from this attempt if the
+    // link is dropped quickly (review IC-4).
+    let keep_dial = state.server_blocks[idx].last_dial;
+    state.server_blocks[idx] = ServerBlock {
+        last_dial: keep_dial,
+        ..ServerBlock::default()
+    };
 }
 
 pub fn server_block_clear(state: &mut BotState, idx: usize) {
@@ -765,13 +779,60 @@ pub fn irc_printf(state: &mut BotState, line: &str) -> i32 {
     send_line(state, line)
 }
 
+/// The formatted line of `ircf!`: written into one buffer allocated at
+/// MAX_BUFFER and never regrown, so no prefix of a ~A2S reply's plaintext is
+/// freed unwiped (C formats into a wiped stack buffer).  A line that would
+/// not fit keeps the prefix that fits and is padded with spaces to
+/// MAX_BUFFER bytes: irc_printf refuses it, logging the same verb as the
+/// full line would have.
+struct IrcLine {
+    buf: zeroize::Zeroizing<String>,
+    over: bool,
+}
+
+impl std::fmt::Write for IrcLine {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if self.over {
+            return Ok(());
+        }
+        let room = MAX_BUFFER - self.buf.len();
+        if s.len() <= room {
+            self.buf.push_str(s);
+        } else {
+            let mut cut = room;
+            while !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.buf.push_str(&s[..cut]);
+            self.over = true;
+        }
+        Ok(())
+    }
+}
+
+/// format! for `ircf!`, into an [`IrcLine`] buffer (see there).
+pub fn irc_fmt(args: std::fmt::Arguments<'_>) -> zeroize::Zeroizing<String> {
+    let mut w = IrcLine {
+        buf: zeroize::Zeroizing::new(String::with_capacity(MAX_BUFFER)),
+        over: false,
+    };
+    let _ = std::fmt::Write::write_fmt(&mut w, args);
+    if w.over {
+        while w.buf.len() < MAX_BUFFER {
+            w.buf.push(' ');
+        }
+    }
+    w.buf
+}
+
 /// `ircf!(state, "FMT\r\n", args...)` -- irc_printf with format!.
 #[macro_export]
 macro_rules! ircf {
-    // Zeroizing: a ~A2S reply's plaintext is wiped once the line is sent
-    // (sealed or not), as C wipes irc_printf's buffer (review 2026-10-25 L1).
+    // Zeroizing and never regrown (irc_fmt): a ~A2S reply's plaintext is
+    // wiped once the line is sent (sealed or not), as C wipes irc_printf's
+    // buffer (review 2026-10-25 L1).
     ($st:expr, $($arg:tt)*) => {
-        $crate::irc_client::irc_printf($st, &zeroize::Zeroizing::new(format!($($arg)*)))
+        $crate::irc_client::irc_printf($st, &$crate::irc_client::irc_fmt(format_args!($($arg)*)))
     };
 }
 
@@ -850,7 +911,7 @@ fn a2r_seal_reply(state: &mut BotState, line: &str) -> Option<i32> {
 
 /// PING or PONG as the command of a finished line (either direction), for
 /// HIDEPINGPONG.  A CTCP PING rides inside PRIVMSG and never matches.
-pub fn line_is_keepalive(line: &str) -> bool {
+fn line_is_keepalive(line: &str) -> bool {
     let mut l = line.trim_start_matches(' ');
     if l.starts_with(':') {
         l = l.find(' ').map_or("", |i| &l[i..]).trim_start_matches(' ');
@@ -888,7 +949,7 @@ pub fn write_raw(state: &mut BotState, line: &[u8]) -> i32 {
         state.log.log_raw(&state.isup, "[RAW_SEND] ", &s);
     }
     let res = match state.irc.as_mut() {
-        Some(c) => c.queue(line).map(|_| c.is_tls()),
+        Some(c) => c.queue(line),
         None => return -1,
     };
     match res {
@@ -910,7 +971,7 @@ pub fn write_raw(state: &mut BotState, line: &[u8]) -> i32 {
     }
 }
 
-/// Dial the next eligible server: its configured port, or 6667 then 6697.
+/// Dial the next eligible server: its stored port, else 6667 (IC-6: no fallback).
 /// Port 6697 is TLS.
 pub fn connect(state: &mut BotState) {
     if state.irc.is_some() || state.irc_dial.is_some() {
@@ -962,7 +1023,12 @@ pub fn connect(state: &mut BotState) {
     // a new one's is on its way) the old 0..5 s jitter; with no hub link at
     // all a random 0..29 s, so bots of one host that start together do not
     // burst one server.  A new order clears a wait drawn before it.
-    if managed {
+    // A bot move (D6, RPL-2) keeps the slot wait and the pace gap: one host's
+    // bots moved to the same server dial a gap apart.  An operator `jump`
+    // stays immediate.  A moved bot's pending slot is kept while it waits.
+    let moved = jumped.is_some() && state.jump_why == "move";
+    let hub_managed = !state.hubs.is_empty() && !once && !state.server_list.is_empty();
+    if managed || (moved && hub_managed) {
         if state.pool_dial_at == 0 {
             let wait = if state.pool_order_known {
                 let o = &state.pool_order;
@@ -980,12 +1046,30 @@ pub fn connect(state: &mut BotState) {
             };
             state.pool_dial_at = attempt_now + wait;
             if state.pool_dial_at > attempt_now {
+                if moved {
+                    state.jump_slot1 = jumped.map_or(0, |j| j + 1);
+                }
                 return;
             }
         } else if attempt_now < state.pool_dial_at {
+            if moved {
+                state.jump_slot1 = jumped.map_or(0, |j| j + 1);
+            }
             return;
         }
         state.pool_dial_at = 0;
+    }
+    if moved
+        && hub_managed
+        && state.pool_order_known
+        && state.pool_order.gap > 0
+        && let Some(j) = jumped
+        && let Some(b) = state.server_blocks.get(j)
+        && b.last_dial != 0
+        && attempt_now - b.last_dial < i64::from(state.pool_order.gap)
+    {
+        state.jump_slot1 = j + 1; // the pace gap: try again at the next tick
+        return;
     }
     let pick = if once {
         None
@@ -1050,14 +1134,18 @@ pub fn connect(state: &mut BotState) {
             None => (server_str.as_str(), None),
         }
     };
-    // If port specified: only try that port. Otherwise try 6667, then 6697
+    // IC-6: the admin's port, else 6667; never another port behind it
     let ports: Vec<&str> = match port.filter(|p| !p.is_empty()) {
         Some(p) => vec![p],
-        None => vec!["6667", "6697"],
+        None => vec!["6667"],
     };
     if host.len() >= 256 {
         // > POOL_HOST_MAX: never from a valid entry
         logm!(state, L_INFO, "[WARN] Server name too long; skipped.\n");
+        // move on, or pick() picks this same slot every attempt (IC-5)
+        if !once {
+            state.current_server_index += 1;
+        }
         return;
     }
 
@@ -1095,9 +1183,9 @@ pub fn connect(state: &mut BotState) {
 }
 
 /// Review 16: the IRC dial in flight (C irc_client.c `g_dial`).  connect()
-/// picks the server and starts it: each address of each port (the configured
-/// one, else 6667 then 6697 with TLS) gets a non-blocking connect, and a TLS
-/// port then a non-blocking handshake, both driven by poll events on the
+/// picks the server and starts it: each address of the server's port (the
+/// one the admin stored, else 6667; IC-6: no 6697 fallback) gets a
+/// non-blocking connect, and port 6697 (TLS) then a non-blocking handshake, both driven by poll events on the
 /// dial's token and bounded per step by dial_tick (CONNECT_TIMEOUT_SECS a
 /// connect, TLS_HANDSHAKE_TIMEOUT the handshake).  The blocking connect froze
 /// the bot up to 10 s per dead address.  state.irc stays None until the link
@@ -1371,7 +1459,7 @@ fn dial_tls_failed(state: &mut BotState) {
         None => logm!(
             state,
             L_INFO,
-            "[INFO] SSL handshake failed. Trying insecure.\n"
+            "[INFO] SSL handshake failed; not trying further ports.\n"
         ),
     }
     dial_drop(state);
@@ -1387,6 +1475,7 @@ fn dial_up(state: &mut BotState) {
     let Some((sock, token, _)) = d.conn.take() else {
         return;
     };
+    state.nick_generation_attempt = 0; // a new link starts the alternates over
     if d.tls.is_none() {
         state.irc_tls_verified = false;
         state.irc_tls_why.clear();
@@ -1396,6 +1485,7 @@ fn dial_up(state: &mut BotState) {
         token,
         tls: d.tls.take(),
         rbuf: Vec::new(),
+        discarding: false,
         wbuf: Vec::new(),
         #[cfg(feature = "test-hooks")]
         capture: false,
@@ -1504,9 +1594,28 @@ fn handle_read(state: &mut BotState, token: mio::Token) {
             let _ = conn.flush();
             let mut lines = Vec::new();
             let mut start = 0;
+            if conn.discarding {
+                match conn.rbuf.windows(2).position(|w| w == b"\r\n") {
+                    Some(p) => {
+                        conn.rbuf.drain(..p + 2);
+                        conn.discarding = false;
+                    }
+                    None => {
+                        // still inside the overlong line: drop it, keep only
+                        // a trailing CR (the CRLF may straddle this read)
+                        let keep = conn.rbuf.last() == Some(&b'\r');
+                        conn.rbuf.clear();
+                        if keep {
+                            conn.rbuf.push(b'\r');
+                        }
+                    }
+                }
+            }
             let buf = &conn.rbuf;
             while let Some(p) = buf[start..].windows(2).position(|w| w == b"\r\n") {
-                lines.push(String::from_utf8_lossy(&buf[start..start + p]).into_owned());
+                let bytes = &buf[start..start + p];
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                lines.push(String::from_utf8_lossy(&bytes[..end]).into_owned());
                 start += p + 2;
             }
             conn.rbuf.drain(..start);
@@ -1519,7 +1628,6 @@ fn handle_read(state: &mut BotState, token: mio::Token) {
             if state.irc.as_ref().map(|c| c.token) != Some(token) {
                 return;
             }
-            let line = crate::cstr::until_nul(&line).to_string();
             if !HIDEPINGPONG || !line_is_keepalive(&line) {
                 state.log.log_raw(&state.isup, "[RAW_RECV] ", &line);
             }
@@ -1529,7 +1637,13 @@ fn handle_read(state: &mut BotState, token: mio::Token) {
             return;
         };
         if conn.rbuf.len() >= IRC_RBUF_CAP {
+            // keep a trailing CR: the CRLF may straddle the next read
+            let keep = conn.rbuf.last() == Some(&b'\r');
             conn.rbuf.clear();
+            if keep {
+                conn.rbuf.push(b'\r');
+            }
+            conn.discarding = true;
             logm!(
                 state,
                 L_INFO,
@@ -1602,7 +1716,7 @@ pub fn check_status(state: &mut BotState) {
         return;
     }
 
-    // Registration watchdog.  Any received byte refreshes last_pong_time, and
+    // Registration watchdog.  A complete received line refreshes last_pong_time, and
     // a server answers an unregistered client's PING (451 or PONG), so without
     // this a link that never reaches 001 is held open forever, off IRC.
     if state.status & S_AUTHED == 0 && now - state.connection_time > IRC_REGISTER_TIMEOUT {
@@ -1647,37 +1761,40 @@ pub fn check_status(state: &mut BotState) {
         if state.status & S_CONNECTED == 0 {
             return; // the check dropped this link
         }
-        channel::check_joins(state);
-        if !state.nick_change_pending {
-            if !irc_eq(&state.current_nick, &state.target_nick)
-                && !irc_eq(&state.nick_refused, &state.target_nick)
-            {
-                if now - state.nick_release_time > NICK_TAKE_TIME {
-                    if now - state.last_nick_attempt > NICK_RETRY_TIME {
-                        let t = state.target_nick.clone();
-                        logm!(
-                            state,
-                            L_INFO,
-                            "[INFO] Attempting to reclaim primary nick '{}'.\n",
-                            t
-                        );
-                        attempt_nick_change(state, &t);
-                    }
-                } else {
+        // channel::check_joins() runs once per tick from the main loop, right
+        // after this function (MN-4).
+
+        if !irc_eq(&state.current_nick, &state.target_nick)
+            && !irc_eq(&state.nick_refused, &state.target_nick)
+        {
+            if now - state.nick_release_time > NICK_TAKE_TIME {
+                if now - state.last_nick_attempt > NICK_RETRY_TIME {
+                    let t = state.target_nick.clone();
                     logm!(
                         state,
                         L_INFO,
-                        "[INFO] Nick reclaim on hold. {} seconds remaining.\n",
-                        NICK_TAKE_TIME - (now - state.nick_release_time)
+                        "[INFO] Attempting to reclaim primary nick '{}'.\n",
+                        t
+                    );
+                    attempt_nick_change(state, &t);
+                }
+            } else {
+                // once per hold, not once per loop tick (IC-7)
+                static HOLD_LOGGED_FOR: std::sync::atomic::AtomicI64 =
+                    std::sync::atomic::AtomicI64::new(0);
+                if HOLD_LOGGED_FOR.swap(
+                    state.nick_release_time,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) != state.nick_release_time
+                {
+                    logm!(
+                        state,
+                        L_INFO,
+                        "[INFO] Nick reclaim on hold for {} seconds.\n",
+                        NICK_TAKE_TIME
                     );
                 }
             }
-        } else {
-            logm!(
-                state,
-                L_INFO,
-                "[INFO] Nick reclaim skipped: nick change pending.\n"
-            );
         }
     }
 }
@@ -1735,20 +1852,22 @@ pub fn generate_new_nick(state: &mut BotState) {
     if base.is_empty() {
         base = "bot".into();
     }
+    // Every alternate refused: wrap around and send the first again, so
+    // registration is never left silent until the timeout (IC-9).  dial_up()
+    // starts each link from 0.
+    let attempt = if attempt >= SUFFIXES.len() + 10 {
+        0
+    } else {
+        attempt
+    };
     let new_nick = if attempt < SUFFIXES.len() {
         format!("{}{}", base, SUFFIXES[attempt] as char)
     } else {
-        let n = attempt - SUFFIXES.len();
-        if n < 10 {
-            format!("{base}{n}")
-        } else {
-            state.nick_generation_attempt = 0;
-            return;
-        }
+        format!("{base}{}", attempt - SUFFIXES.len())
     };
     let new_nick = trunc_string(&new_nick, MAX_NICK);
     state.current_nick = new_nick.clone();
-    state.nick_generation_attempt += 1;
+    state.nick_generation_attempt = attempt + 1;
     attempt_nick_change(state, &new_nick);
 }
 

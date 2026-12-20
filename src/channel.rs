@@ -28,6 +28,16 @@ pub fn add(state: &mut BotState, name: &str) -> Option<usize> {
         logm!(state, L_INFO, "[CHAN] Not a channel name, not added\n");
         return None;
     }
+    // A name whose escaped form is over the c| / C| field cap would be written
+    // and then dropped at the next load (review RCG-4).
+    if field_codec::escape(name).len() >= MAX_CHAN {
+        logm!(
+            state,
+            L_INFO,
+            "[CHAN] Name too long once escaped, not added\n"
+        );
+        return None;
+    }
     // The hub holds at most this many channel rows (tombstones included); an
     // uncapped list let one config frame use up memory.
     if state.chans.len() >= CFG_MAX_CHANNELS {
@@ -235,7 +245,8 @@ fn chan_state_token(state: &mut BotState, ci: usize) -> String {
         "noirc".to_string()
     } else if disabled {
         "disabled".to_string()
-    } else if !join_gate_ready(state) {
+    } else if !(state.join_gate_open || state.join_gate_since == 0) {
+        // read without join_gate_ready()'s side effects (CH-2)
         "gate".to_string()
     } else if !why.is_empty() {
         why
@@ -391,7 +402,8 @@ fn access_fallback(
         let idx = state.chan_req_fallback_idx % n;
         state.chan_req_fallback_idx = (idx + 1) % n;
         let tb_nick = state.trusted_bots[idx].nick().to_string();
-        if tb_nick.is_empty() {
+        // a standalone bot's admin pattern ("bot*!*@h") is not a nick (AU-1)
+        if tb_nick.is_empty() || tb_nick.contains(['*', '?']) {
             continue;
         }
         // Our own record may be in the roster; asking ourselves achieves nothing.
@@ -669,6 +681,13 @@ pub fn invite_check_start(
     mask: &str,
     user: &str,
 ) {
+    if !crate::state::is_rfc_nick(nick) || nick.len() >= MAX_MEMBER_NICK {
+        logm!(state, L_INFO, "[INVITE] Not inviting: not a nick\n");
+        if !id.is_empty() {
+            hub_client::chan_done_send(state, id, false, "bad nick");
+        }
+        return;
+    }
     if state.invite_checks.len() >= crate::state::INVITE_CHECKS {
         logm!(
             state,
@@ -687,7 +706,6 @@ pub fn invite_check_start(
         nick: trunc_string(nick, MAX_MEMBER_NICK),
         mask: trunc_string(mask, MAX_MASK_LEN),
         user: trunc_string(user, 37),
-        seen: false,
         sent: now(),
     });
     ircf!(state, "WHO {}\r\n", nick);
@@ -757,7 +775,7 @@ pub fn invite_check_end(state: &mut BotState, nick: &str) {
     let mut i = 0;
     while i < state.invite_checks.len() {
         let k = &state.invite_checks[i];
-        if !k.seen && irc_eq(&k.nick, nick) {
+        if irc_eq(&k.nick, nick) {
             let k = state.invite_checks.remove(i);
             invite_check_close(state, k, false, "the nick is not on IRC");
         } else {
@@ -1052,6 +1070,9 @@ pub fn access_accept_key(state: &mut BotState, channel: &str, key: &str) {
 /// chan_key_refresh(): key = the newer of ckey@timestamp and lkey@l_ts (a tie
 /// keeps ckey).
 pub fn key_refresh(c: &mut Chan) {
+    // a shorter key must not leave the old key's tail behind (CH-4): the old
+    // String is wiped before it is replaced
+    zeroize::Zeroize::zeroize(&mut c.key);
     c.key = if c.l_ts > c.timestamp {
         c.lkey.clone()
     } else {
@@ -1059,10 +1080,9 @@ pub fn key_refresh(c: &mut Chan) {
     };
 }
 
+/// The one key check (CG-2); "" = the key was taken off.
 fn learned_key_ok(k: &str) -> bool {
-    k.len() < MAX_KEY
-        && k.bytes()
-            .all(|c| c > 0x20 && c != b',' && c != b'|' && c < 0x7f)
+    crate::chancmd::key_valid(k)
 }
 
 /// chan_learn(): a key / +k+i this bot saw, stamped past both stamps; false
@@ -1094,7 +1114,7 @@ pub fn learned_forget(c: &mut Chan) {
 /// chan_learned_ingest(): one "chan|key|modes|ts" body from a hub or the
 /// config (managed channels only).
 pub fn learned_ingest(state: &mut BotState, body: &str) -> bool {
-    if body.len() >= MAX_CHAN + MAX_KEY + 48 {
+    if body.len() >= CHAN_K_LINE_MAX {
         return false;
     }
     let f: Vec<&str> = body.split('|').collect();
@@ -1126,17 +1146,16 @@ pub fn learned_ingest(state: &mut BotState, body: &str) -> bool {
 }
 
 /// chan_format_l(): the K| line; "" when it overflows the K| buffer
-/// (an escaped name can be three times its raw length).
-pub fn format_k(c: &Chan) -> String {
-    let l = format!(
-        "K|{}|{}|{}|{}\n",
-        field_codec::escape(&c.name),
-        c.lkey,
-        c.modes,
-        c.l_ts
-    );
-    if l.len() >= MAX_CHAN + MAX_KEY + 48 {
-        return String::new();
+/// (an escaped name can be three times its raw length).  It holds the
+/// learned key: built in a wiped-on-drop buffer sized up front, so it never
+/// regrows (u32 modes and i64 stamp fit the 64 spare bytes).
+pub fn format_k(c: &Chan) -> zeroize::Zeroizing<String> {
+    use std::fmt::Write as _;
+    let name = field_codec::escape(&c.name);
+    let mut l = zeroize::Zeroizing::new(String::with_capacity(name.len() + c.lkey.len() + 64));
+    let _ = writeln!(l, "K|{}|{}|{}|{}", name, c.lkey, c.modes, c.l_ts);
+    if l.len() >= CHAN_K_LINE_MAX {
+        return zeroize::Zeroizing::new(String::new());
     }
     l
 }

@@ -100,7 +100,6 @@ fn src_nick(nuh: &str) -> Option<&str> {
 /// up the source idle longest), note the victim, step the window of `kind`.
 /// Some(a) when it tripped; `a` = an authorised victim was seen since the
 /// last trip of this kind.
-#[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub fn track(
     flood: &mut [FloodSrc],
@@ -116,7 +115,7 @@ pub fn track(
 
 /// track() that also notes `nu` (nick!user) as a contributor of a join.
 #[allow(clippy::too_many_arguments)]
-pub fn track_nu(
+fn track_nu(
     flood: &mut [FloodSrc],
     host: &str,
     nu: &str,
@@ -152,16 +151,21 @@ pub fn track_nu(
     };
     let f = &mut flood[i];
     f.last_ms = now_ms;
-    if victim_auth {
-        f.victim_auth |= 1u8 << kind;
-    }
     let join = kind == FloodKind::Join as usize;
-    if join {
-        // the window restarts on this event: its contributors go with it
+    {
+        // the window restarts on this event: what it had gathered goes with it
+        // -- the join contributors, and the authorised-victim bit (CF-1: an
+        // old kick of a bot must not colour a later, unrelated trip)
         let w = &f.w[kind];
         if w.count <= 0 || now_ms - w.start_ms >= i64::from(s) * 1000 {
-            f.jc.clear();
+            f.victim_auth &= !(1u8 << kind);
+            if join {
+                f.jc.clear();
+            }
         }
+    }
+    if victim_auth {
+        f.victim_auth |= 1u8 << kind;
     }
     if !window_hit(&mut f.w[kind], n, s, now_ms) {
         if join && !nu.is_empty() {
@@ -376,10 +380,13 @@ mod tests {
         assert_eq!(src_nick("!u@h"), None);
         assert_eq!(src_nick("tenletters!u@h"), Some("tenletters"));
         assert_eq!(
-            src_nick(&format!("{}!u@h", "n".repeat(31))).map(str::len),
-            Some(31)
+            src_nick(&format!("{}!u@h", "n".repeat(MAX_MEMBER_NICK - 1))).map(str::len),
+            Some(MAX_MEMBER_NICK - 1)
         );
-        assert_eq!(src_nick(&format!("{}!u@h", "n".repeat(32))), None);
+        assert_eq!(
+            src_nick(&format!("{}!u@h", "n".repeat(MAX_MEMBER_NICK))),
+            None
+        );
     }
 
     #[test]

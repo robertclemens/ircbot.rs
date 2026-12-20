@@ -34,12 +34,12 @@ test-hooks = []
 [dependencies]
 # Cryptography (RustCrypto + dalek): AES-256-GCM, HKDF/PBKDF2-SHA256,
 # Ed25519 signatures and X25519 key agreement.
-aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
 x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "zeroize"] }
 hkdf = "0.13"
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
-sha2 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 getrandom = "0.4"
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
@@ -47,9 +47,11 @@ base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 # scrypt for the irckey-v2 IRC key, bcrypt_pbkdf + AES-256-CTR for the
 # OpenSSH key.  All pure Rust.
 scrypt = { version = "0.12", default-features = false }
-bcrypt-pbkdf = { version = "0.11", default-features = false, features = ["alloc"] }
-aes = "0.9"
-ctr = "0.10"
+bcrypt-pbkdf = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+# not used directly: turns on zeroize for bcrypt-pbkdf's Blowfish state (review RKG-4)
+blowfish = { version = "0.10", default-features = false, features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
 
 # Networking: poll loop, sockets (VHOST bind), TLS, HTTPS for the updater.
 # rustls runs on the graviola provider: pure Rust with Rust-level asm, no C
@@ -66,7 +68,7 @@ webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 # OS integration through safe wrappers.
-nix = { version = "0.32", features = ["user", "fs", "signal", "term", "resource", "socket"] }
+nix = { version = "0.32", features = ["user", "fs", "signal", "term", "resource", "socket", "poll"] }
 region = { version = "4", default-features = false }
 signal-hook = { version = "0.4", default-features = false }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }

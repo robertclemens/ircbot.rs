@@ -11,7 +11,6 @@ pub mod auth;
 pub mod bot_comms;
 pub mod botflood;
 // Shared byte for byte with irchub.rs: the hub half (diff) is unused here.
-#[allow(dead_code)]
 pub mod cfg_delta;
 pub mod chancfg;
 pub mod chancmd;

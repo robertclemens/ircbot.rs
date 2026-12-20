@@ -41,9 +41,16 @@ fn harden_process() {
 
 // ---- Terminal input ----------------------------------------------------------------------
 
-/// One line from stdin, without the line ending, cut to `len`-1 bytes.
+/// One line from stdin, without the line ending.  CF2-1: a line longer than
+/// `len`-1 bytes comes back as a lone newline, which no line read here can
+/// ever be (line ends are stripped): as a password it fails exactly as a
+/// wrong one does, with no hint.
 fn read_line(len: usize) -> Zeroizing<String> {
-    ircbot::secret::stdin_line(len).unwrap_or_default()
+    match ircbot::secret::stdin_line_fit(len) {
+        Some((line, true)) => line,
+        Some((_, false)) => Zeroizing::new("\n".to_string()),
+        None => Zeroizing::default(),
+    }
 }
 
 /// Read a password with terminal echo off (plain read when stdin is not a
@@ -108,10 +115,18 @@ fn passfile_create(path: &str, password: &str) -> bool {
     // Written beside it and renamed over it, so a rewrite (-p) never leaves
     // a half-written pass file.
     let tmp = format!("{path}.tmp");
+    // RMN-4: a leftover (or planted symlink) tmp is removed, then a new file
+    // made: create_new never opens an existing one, O_NOFOLLOW never a link
+    if let Err(e) = fs::remove_file(&tmp)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("unlink: {e}");
+        return false;
+    }
     let mut f = match OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
         .mode(0o600)
         .open(&tmp)
     {
@@ -156,7 +171,18 @@ fn passfile_create(path: &str, password: &str) -> bool {
 
 /// The password from the machine-bound pass file.
 fn passfile_load(path: &str) -> Option<Zeroizing<String>> {
-    let md = fs::metadata(path).ok()?;
+    // open first, then look at the descriptor: no stat/open race, and a
+    // symlink is not followed (MN-3)
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let md = file.metadata().ok()?;
+    if !md.is_file() {
+        return None;
+    }
     if md.uid() != nix::unistd::getuid().as_raw() {
         eprintln!("[WARN] {path}: wrong owner, ignoring.");
         return None;
@@ -165,11 +191,21 @@ fn passfile_load(path: &str) -> Option<Zeroizing<String>> {
         eprintln!("[WARN] {path}: must be 0600, ignoring.");
         return None;
     }
-    if md.len() < (SALT_SIZE + GCM_IV_LEN + 1 + GCM_TAG_LEN) as u64 {
+    const PASSFILE_MIN: usize = SALT_SIZE + GCM_IV_LEN + 1 + GCM_TAG_LEN;
+    const PASSFILE_MAX: usize = 1 << 20;
+    if md.len() < PASSFILE_MIN as u64 || md.len() > PASSFILE_MAX as u64 {
         return None;
     }
-    let mut buf = Zeroizing::new(Vec::new());
-    fs::File::open(path).ok()?.read_to_end(&mut buf).ok()?;
+    // RMN-6: read at most one byte past the cap and check the length again:
+    // the file can change between the fstat and the read
+    let mut buf = Zeroizing::new(Vec::with_capacity(md.len() as usize + 1));
+    (&mut file)
+        .take(PASSFILE_MAX as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() < PASSFILE_MIN || buf.len() > PASSFILE_MAX {
+        return None;
+    }
     let ctx = passfile_context();
     let key = crypto::derive_config_key(ctx.as_bytes(), &buf[..SALT_SIZE], PBKDF2_ITERATIONS);
     match crypto::gcm_open(key.as_ref(), &[], &buf[SALT_SIZE..]) {
@@ -188,12 +224,14 @@ fn passfile_load(path: &str) -> Option<Zeroizing<String>> {
 // ---- Setup wizard ----------------------------------------------------------------------------
 
 /// A user's public key for the wizard: pasted, or a path to .public.b64.
-fn wizard_read_pubkey(who: &str) -> String {
+/// None: stdin ended (setup stops and exits 1 once the caller's secrets are
+/// dropped, RMN-8).  C `wizard_read_pubkey`.
+fn wizard_read_pubkey(who: &str) -> Option<String> {
     loop {
         let input = cli::ask("public key", 4096);
         if cli::eof() {
             cli::err("no public key given: setup stopped");
-            std::process::exit(1);
+            return None;
         }
         if input.is_empty() {
             cli::err(&format!(
@@ -234,7 +272,7 @@ fn wizard_read_pubkey(who: &str) -> String {
         };
         cli::kv("fingerprint", &crypto::key_fingerprint(&raw));
         if cli::ask_yes("use this key?", true) {
-            return key;
+            return Some(key);
         }
     }
 }
@@ -267,7 +305,9 @@ fn wizard_test_vhost(vhost: &str) -> Result<(), String> {
     }
 }
 
-fn run_config_wizard() -> io::Result<()> {
+/// The exit code for -setup: 1 when stdin ends at the public key or the
+/// config cannot be written (RMN-3/RMN-8), else 0.  C `run_config_wizard`.
+fn run_config_wizard() -> io::Result<i32> {
     let poll = Poll::new()?;
     cli::header("ircbot", BOT_VERSION, "setup");
     cli::note(&format!(
@@ -282,9 +322,17 @@ fn run_config_wizard() -> io::Result<()> {
         step += 1;
         cli::step(step, "Config password");
         let config_pass = loop {
-            let p = cli::ask_secret("password", MAX_PASS);
-            let c = cli::ask_secret("confirm", MAX_PASS);
-            if !p.is_empty() && *p == *c {
+            // CF2-1: a longer password is refused, never cut to fit
+            let (p, fit) = cli::ask_secret("password", MAX_PASS);
+            if !fit {
+                cli::err(&format!(
+                    "that password is too long (at most {} characters): pick another",
+                    MAX_PASS - 1
+                ));
+                continue;
+            }
+            let (c, cfit) = cli::ask_secret("confirm", MAX_PASS);
+            if cfit && !p.is_empty() && *p == *c {
                 cli::ok("the passwords match");
                 break p;
             }
@@ -298,14 +346,14 @@ fn run_config_wizard() -> io::Result<()> {
         cli::step(step, "Identity (generated here, Curve25519)");
         let Some((priv_key, pub_key)) = crypto::generate_combined_keypair() else {
             cli::err("could not generate the bot's keypair");
-            return Ok(());
+            return Ok(0);
         };
         let Some(uuid) = crypto::gen_uuid_v4() else {
             cli::err("RAND_bytes failed");
-            return Ok(());
+            return Ok(0);
         };
         state.bot_uuid = uuid;
-        *state.hub_key = crypto::b64_encode(priv_key.as_ref());
+        crate::state::key_b64_set(&mut state.hub_key, &priv_key);
         state.hub_key_raw.set(&priv_key);
         drop(priv_key);
         let id_fp = crypto::key_fingerprint(&pub_key);
@@ -332,6 +380,11 @@ fn run_config_wizard() -> io::Result<()> {
             }
         }
         state.user = cli::ask("ident", 64).to_string();
+        // An empty answer means "the nick": store it, so what the summary shows
+        // is what config_load later accepts.
+        if state.user.is_empty() {
+            state.user = state.target_nick.clone();
+        }
         state.gecos = cli::ask("real name", 128).to_string();
         // Optional: most bots dial out from the host's default address.
         cli::note(
@@ -416,6 +469,7 @@ fn run_config_wizard() -> io::Result<()> {
                         ed_pub,
                         ed_pub_set: true,
                         pub64,
+                        ..Default::default()
                     });
                     hub_keys.push(Zeroizing::new(typed));
                     cli::ok(&format!("hub {}: {addr}", state.hubs.len()));
@@ -455,13 +509,21 @@ fn run_config_wizard() -> io::Result<()> {
             cli::note(&format!(
                 "The admin signs in with a Curve25519 key, not a password: on the admin's own machine run 'utils/keygen {name}' (or see 'help +admin' for an openssl recipe) and give its .public.b64 here.  The .private.b64 stays with the admin (chmod 600) for their IRC script."
             ));
-            let pubkey = wizard_read_pubkey(&name);
+            let Some(pubkey) = wizard_read_pubkey(&name) else {
+                config::key_forget();
+                return Ok(1);
+            };
             cli::note(
                 "Usermasks the admin is known by (e.g. nick!*@*.example.com); an empty line ends the list, at least one.",
             );
             let mut masks: Vec<String> = Vec::new();
             while masks.len() < 20 {
-                let m = cli::ask(&format!("usermask {}", masks.len() + 1), MAX_MASK_LEN);
+                // Leave room for a full UTF-8 character past the record cap.
+                let m = cli::ask(&format!("usermask {}", masks.len() + 1), MAX_MASK_LEN + 4);
+                if ircbot::field_codec::escape(&m).len() >= MAX_MASK_LEN {
+                    cli::err("usermask too long");
+                    continue;
+                }
                 if cli::eof() {
                     break;
                 }
@@ -511,14 +573,7 @@ fn run_config_wizard() -> io::Result<()> {
             cli::skv("mode", "standalone");
         }
         cli::skv("nick", &state.target_nick);
-        cli::skv(
-            "ident",
-            if state.user.is_empty() {
-                "(the nick)"
-            } else {
-                &state.user
-            },
-        );
+        cli::skv("ident", &state.user);
         cli::skv(
             "real name",
             if state.gecos.is_empty() {
@@ -594,7 +649,7 @@ fn run_config_wizard() -> io::Result<()> {
         // Fail-secure (hardening F1): no admin uuid from a failed RNG.
         let Some(uuid) = crypto::gen_uuid_v4() else {
             cli::err("RAND_bytes failed: no admin uuid, setup stopped (nothing written)");
-            return Ok(());
+            return Ok(0);
         };
         let t = now();
         state.user_records.push(UserRecord {
@@ -632,8 +687,13 @@ fn run_config_wizard() -> io::Result<()> {
         c.status = ChanStatus::Out;
     }
 
-    config::write(&mut state, &config_pass);
+    let wrote = config::write(&mut state, &config_pass);
     config::key_forget();
+    if !wrote {
+        // RMN-3: never "wrote" a config that is not there
+        cli::err(&format!("could not write {CONFIG_FILE}: setup stopped"));
+        return Ok(1);
+    }
     println!();
     cli::ok(&format!("wrote {CONFIG_FILE}"));
     cli::kv("next", "./ircbot -p, then ./ircbot");
@@ -646,7 +706,7 @@ fn run_config_wizard() -> io::Result<()> {
         );
     }
     println!();
-    Ok(())
+    Ok(0)
 }
 
 // ---- Daemon ------------------------------------------------------------------------------------
@@ -668,9 +728,15 @@ fn lock_pid_file() -> Option<fs::File> {
         .write(true)
         .create(true)
         .truncate(false)
+        .custom_flags(nix::libc::O_NOFOLLOW)
         .mode(0o600)
         .open(PID_FILE)
         .ok()?;
+    // RMN-5: never through a symlink, and only a regular file is locked and
+    // truncated
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
     if f.try_lock().is_err() {
         // Started by the production cron line: stamp the running node's pid
         // file, its proof that cron fires (cron_tick).
@@ -778,11 +844,14 @@ fn main() {
             eprintln!("Error: Config file '{CONFIG_FILE}' already exists.");
             std::process::exit(1);
         }
-        if let Err(e) = run_config_wizard() {
-            eprintln!("Setup failed: {e}");
-            std::process::exit(1);
+        match run_config_wizard() {
+            Ok(0) => return,
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("Setup failed: {e}");
+                std::process::exit(1);
+            }
         }
-        return;
     }
 
     if do_passfile {
@@ -792,13 +861,22 @@ fn main() {
         ));
         println!();
         let pass = loop {
-            let p1 = cli::ask_secret("password", MAX_PASS);
+            let (p1, fit) = cli::ask_secret("password", MAX_PASS);
+            if !fit {
+                // CF2-1: no config password is longer, so this one cannot be it
+                cli::err(&format!(
+                    "that password is too long (at most {} characters)",
+                    MAX_PASS - 1
+                ));
+                continue;
+            }
             if p1.is_empty() {
                 cli::err("the password cannot be empty");
+                drop(p1); // exit() runs no destructors: wipe it first (RMN-8)
                 std::process::exit(1);
             }
-            let p2 = cli::ask_secret("confirm", MAX_PASS);
-            if *p1 == *p2 {
+            let (p2, fit2) = cli::ask_secret("confirm", MAX_PASS);
+            if fit2 && *p1 == *p2 {
                 break p1;
             }
             cli::err("the passwords do not match: again");
@@ -810,6 +888,7 @@ fn main() {
             return;
         }
         cli::err(&format!("could not write {PASS_FILE}"));
+        drop(pass); // exit() runs no destructors: wipe it first (RMN-8)
         std::process::exit(1);
     }
 
@@ -825,6 +904,7 @@ fn main() {
             let p = get_password("Config Password", MAX_PASS);
             if p.is_empty() {
                 eprintln!("No password provided.");
+                drop(p); // exit() runs no destructors: wipe it first (RMN-8)
                 std::process::exit(1);
             }
             p
@@ -835,12 +915,13 @@ fn main() {
         std::process::exit(identity(password));
     }
 
-    println!("{BOT_NAME} {BOT_VERSION}");
+    // RMN-11: the version line after the install check, as C
     if updater::install_in_progress() {
         eprintln!("An upgrade is installing here; not starting");
         return;
     }
     updater::stage_boot_clean();
+    println!("{BOT_NAME} {BOT_VERSION}");
     daemonize();
 
     let Some(pid_file) = lock_pid_file() else {
@@ -967,12 +1048,22 @@ fn run(password: Zeroizing<String>, pid_file: fs::File, self_exe: String) -> i32
     if !state.hub_key_raw.is_locked() {
         eprintln!("Warning: mlock failed - secrets may reach swap.");
     }
+    if !state.startup_password.is_locked() {
+        eprintln!("[WARN] mlock of the startup password page failed: it may be swapped out.");
+    }
     state.executable_path = self_exe;
 
     let shutdown = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         let _ = signal_hook::flag::register(sig, Arc::clone(&shutdown));
     }
+    // HM-6 (C sigaction(SIGHUP, SIG_IGN)): a stray SIGHUP no longer kills the
+    // bot without its orderly stop.  A handler on a flag nobody reads is the
+    // same as ignoring it, without `unsafe`; nothing reloads.
+    let _ = signal_hook::flag::register(
+        signal_hook::consts::SIGHUP,
+        Arc::new(AtomicBool::new(false)),
+    );
 
     if !config::load(&mut state, &password, CONFIG_FILE) {
         let _ = fs::remove_file(PID_FILE);

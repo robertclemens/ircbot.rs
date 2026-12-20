@@ -56,6 +56,12 @@ fn safe_token(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|c| c > 0x20 && c != 0x7f)
 }
 
+/// A ban mask: a token that does not start with ':' (the server would take it
+/// as the trailing parameter and set a different mask; review CE-4).
+fn safe_mask(s: &str, max: usize) -> bool {
+    safe_token(s, max) && !s.starts_with(':')
+}
+
 /// snprintf(dst, dsz, lower(src)).
 fn lower_copy(src: &str, dsz: usize) -> String {
     trunc(src, dsz).to_ascii_lowercase()
@@ -82,7 +88,8 @@ fn rremove(c: &mut Chan, nick: &str) {
 }
 
 /// What "authorised" depends on: the trusted bots, the user and mask records
-/// (none of which has one change hook) and cfg_gen.  The records are hashed
+/// (none of which has one change hook).  cfg_gen is not an input:
+/// is_authorised reads no chancfg data.  The records are hashed
 /// at most every 200 ms; a change bumps state.auth_gen, which retires every
 /// roster entry's cached verdict at once.
 fn fp_str(h: u64, s: &str) -> u64 {
@@ -94,10 +101,7 @@ fn fp_str(h: u64, s: &str) -> u64 {
 
 fn auth_epoch(state: &BotState) -> u32 {
     let ms = mono_ms();
-    if state.auth_gen.get() != 0
-        && state.auth_seen_cfg_gen.get() == state.cfg_gen
-        && ms - state.auth_fp_ms.get() < 200
-    {
+    if state.auth_gen.get() != 0 && ms - state.auth_fp_ms.get() < 200 {
         return state.auth_gen.get();
     }
     let mut h: u64 = 14695981039346656037;
@@ -109,7 +113,9 @@ fn auth_epoch(state: &BotState) -> u32 {
         h = fp_str(fp_str(h, &m.mask), &m.uuid).wrapping_add(u64::from(m.is_active));
     }
     for u in &state.user_records {
-        h = fp_str(h, &u.uuid).wrapping_add(u64::from(u.is_active));
+        h = fp_str(h, &u.uuid)
+            .wrapping_add(u64::from(u.is_active))
+            .wrapping_add((u.typ as u64 & 0xff) << 8); // a<->o changes standing (CE-3)
     }
     // an oper's standing is per channel (user_flags plan §6)
     for r in &state.uchan_records {
@@ -121,12 +127,8 @@ fn auth_epoch(state: &BotState) -> u32 {
         .wrapping_add(state.mask_records.len() as u64 * 5)
         .wrapping_add(state.user_records.len() as u64)
         .wrapping_add(state.uchan_records.len() as u64 * 7);
-    if state.auth_gen.get() == 0
-        || h != state.auth_fp.get()
-        || state.auth_seen_cfg_gen.get() != state.cfg_gen
-    {
+    if state.auth_gen.get() == 0 || h != state.auth_fp.get() {
         state.auth_fp.set(h);
-        state.auth_seen_cfg_gen.set(state.cfg_gen);
         let g = state.auth_gen.get().wrapping_add(1);
         state.auth_gen.set(if g == 0 { 1 } else { g });
     }
@@ -190,6 +192,9 @@ pub fn roster_set(
             c.roster.len() - 1
         }
     };
+    // CE-7: a new member or a new hostmask is globbed at the next ban sweep
+    let check = c.roster[i].enf_check || c.roster[i].hostmask != hostmask;
+    let retry = c.roster[i].enf_retry;
     c.roster[i] = RosterEntry {
         nick: nick.to_string(),
         hostmask: hostmask.to_string(),
@@ -199,6 +204,8 @@ pub fn roster_set(
         // the cached verdict was for the old hostmask
         authorised: Cell::new(false),
         auth_gen: Cell::new(0),
+        enf_check: check,
+        enf_retry: retry,
     };
     true
 }
@@ -260,6 +267,23 @@ fn elig_cmp(a: &Elig, b: &Elig) -> Ordering {
     a.h.cmp(&b.h).then_with(|| a.id.cmp(&b.id))
 }
 
+/// CE-6 (review 2026-12-13), C `g_deal`: inside a batch (the +bitch sweep,
+/// one jobs tick) nothing edits a roster -- only IRC input does -- so each
+/// channel's deal (this bot's pos of n) is worked out once and kept until the
+/// batch ends.  Outside a batch every call deals afresh, as before.
+const DEAL_MEMO_MAX: usize = 16;
+
+/// The memo: None outside a batch; (channel, its deal) inside one.
+type DealMemo = Option<Vec<(usize, Option<(usize, usize)>)>>;
+
+thread_local! {
+    static DEAL_MEMO: std::cell::RefCell<DealMemo> = const { std::cell::RefCell::new(None) };
+}
+
+fn deal_batch(on: bool) {
+    DEAL_MEMO.with(|m| *m.borrow_mut() = on.then(Vec::new));
+}
+
 /// The deal: this bot's backup index (0 = holds the job now) for job JOB_* in
 /// channel `ci`, or -1 when it takes no part (not opped, not in the deal).
 pub fn deal_rank(state: &BotState, ci: usize, job: usize) -> i32 {
@@ -269,6 +293,35 @@ pub fn deal_rank(state: &BotState, ci: usize, job: usize) -> i32 {
     if !c.i_am_opped || job >= JOB_COUNT {
         return -1;
     }
+    let memo = DEAL_MEMO.with(|m| {
+        m.borrow()
+            .as_ref()
+            .and_then(|v| v.iter().find(|e| e.0 == ci).map(|e| e.1))
+    });
+    let deal = match memo {
+        Some(d) => d,
+        None => {
+            let d = deal_compute(state, ci);
+            DEAL_MEMO.with(|m| {
+                if let Some(v) = m.borrow_mut().as_mut()
+                    && v.len() < DEAL_MEMO_MAX
+                {
+                    v.push((ci, d));
+                }
+            });
+            d
+        }
+    };
+    let Some((pos, n)) = deal else {
+        return -1;
+    };
+    let primary = job % n;
+    ((pos + n - primary) % n) as i32
+}
+
+/// This bot's place in channel `ci`'s deal: (pos, n eligible bots).
+fn deal_compute(state: &BotState, ci: usize) -> Option<(usize, usize)> {
+    let c = &state.chans[ci];
     let mut el: Vec<Elig> = Vec::new();
     let lc = lower_copy(&c.name, MAX_CHAN);
     let me = trunc_string(
@@ -280,7 +333,7 @@ pub fn deal_rank(state: &BotState, ci: usize, job: usize) -> i32 {
         64,
     );
     if !elig_add(&mut el, &lc, &me) {
-        return -1;
+        return None;
     }
     for e in &c.roster {
         if el.len() > MAX_ROSTER_SIZE {
@@ -301,12 +354,8 @@ pub fn deal_rank(state: &BotState, ci: usize, job: usize) -> i32 {
         elig_add(&mut el, &lc, id);
     }
     el.sort_by(elig_cmp);
-    let Some(pos) = el.iter().rposition(|e| e.id == me) else {
-        return -1;
-    };
-    let n = el.len();
-    let primary = job % n;
-    ((pos + n - primary) % n) as i32
+    let pos = el.iter().rposition(|e| e.id == me)?;
+    Some((pos, el.len()))
 }
 
 // ---- ban masks (section 6.1) ------------------------------------------------------
@@ -446,7 +495,7 @@ fn allowed_members(state: &BotState, ci: usize, mask: &str) -> Option<String> {
 /// "user <name>").  `ci` None = no channel, so only the overlap half runs
 /// (a `*` ban).
 pub fn ban_allowed_why(state: &BotState, ci: Option<usize>, mask: &str) -> Result<(), String> {
-    if !safe_token(mask, BAN_MASK_MAX) {
+    if !safe_mask(mask, BAN_MASK_MAX) {
         return Err("bad mask".into());
     }
     if let Some(ci) = ci
@@ -461,12 +510,12 @@ pub fn ban_allowed_why(state: &BotState, ci: Option<usize>, mask: &str) -> Resul
 }
 
 /// Section 6.2 steps 1 + 2 for a ban that has not been set yet.
-pub fn ban_allowed(state: &BotState, ci: usize, mask: &str) -> bool {
+fn ban_allowed(state: &BotState, ci: usize, mask: &str) -> bool {
     ban_allowed_why(state, Some(ci), mask).is_ok()
 }
 
 /// The configured ban type for `nuh`, then the narrowing retry 2 -> 0 -> 7 -> 5.
-pub fn auto_ban_mask(state: &BotState, ci: usize, nuh: &str) -> Option<String> {
+fn auto_ban_mask(state: &BotState, ci: usize, nuh: &str) -> Option<String> {
     let first = cset(state, ci, CsetId::BanType);
     let order = [first, 2, 0, 7, 5];
     for i in 0..order.len() {
@@ -564,11 +613,10 @@ pub fn offence(state: &mut BotState, chan: &str, nuh: &str) -> u32 {
 /// `record` false only looks.
 fn recent_check(state: &mut BotState, key: &str, window_ms: i64, record: bool) -> bool {
     let t = mono_ms();
-    let lk = lower_copy(key, MAX_CHAN + 8 + MAX_MASK_LEN);
     if state
         .enf_recent
         .iter()
-        .any(|r| r.when_ms != 0 && r.key == lk && t - r.when_ms < window_ms)
+        .any(|r| r.when_ms != 0 && r.key == key && t - r.when_ms < window_ms)
     {
         return true;
     }
@@ -576,17 +624,22 @@ fn recent_check(state: &mut BotState, key: &str, window_ms: i64, record: bool) -
         return false;
     }
     let idx = state.enf_recent_idx;
-    state.enf_recent[idx].key = lk;
+    state.enf_recent[idx].key = key.to_owned();
     state.enf_recent[idx].when_ms = t;
     state.enf_recent_idx = (idx + 1) % ENF_RECENT;
     false
 }
 
 fn recent_key_of(name: &str, act: &str, target: &str) -> String {
-    trunc_string(
+    let mut key = trunc_string(
         &format!("{name}|{act}|{target}"),
         MAX_CHAN + 8 + MAX_MASK_LEN,
     )
+    .into_bytes();
+    for byte in &mut key {
+        *byte = crate::cstr::irc_lower(*byte);
+    }
+    String::from_utf8(key).expect("IRC case folding preserves UTF-8")
 }
 
 fn recent_key(state: &mut BotState, name: &str, act: &str, target: &str, window_ms: i64) -> bool {
@@ -599,10 +652,7 @@ fn recent_peek(state: &mut BotState, name: &str, act: &str, target: &str, window
 
 /// The echo of an act (our KICK / MODE coming back) ends its pending window.
 fn recent_ack(state: &mut BotState, name: &str, act: &str, target: &str) {
-    let lk = lower_copy(
-        &recent_key_of(name, act, target),
-        MAX_CHAN + 8 + MAX_MASK_LEN,
-    );
+    let lk = recent_key_of(name, act, target);
     for r in &mut state.enf_recent {
         if r.when_ms != 0 && r.key == lk {
             r.when_ms = 0;
@@ -710,7 +760,7 @@ enum BanSet {
 /// `who`: the member or record a refused mask would hit (Hits / Overlap).
 fn ban_set(state: &mut BotState, ci: usize, mask: &str, why: &str, who: &mut String) -> BanSet {
     let c = &state.chans[ci];
-    if !c.i_am_opped || !safe_token(mask, BAN_MASK_MAX) {
+    if !c.i_am_opped || !safe_mask(mask, BAN_MASK_MAX) {
         return BanSet::Noop;
     }
     if live_has_ban(c, mask) {
@@ -770,7 +820,7 @@ fn act_ban(state: &mut BotState, ci: usize, mask: &str, why: &str) {
 
 fn act_unban(state: &mut BotState, ci: usize, mask: &str, why: &str) {
     let c = &state.chans[ci];
-    if !c.i_am_opped || !safe_token(mask, BAN_MASK_MAX) || !live_has_ban(c, mask) {
+    if !c.i_am_opped || !safe_mask(mask, BAN_MASK_MAX) || !live_has_ban(c, mask) {
         return;
     }
     let name = c.name.clone();
@@ -1128,6 +1178,7 @@ fn jobs_drop(state: &mut BotState, ci: usize, act: JobAct) {
 
 fn jobs_tick(state: &mut BotState) {
     let t = mono_ms();
+    deal_batch(true);
     for i in 0..MAX_PENDING_JOBS {
         if !state.jobs[i].used {
             continue;
@@ -1162,6 +1213,7 @@ fn jobs_tick(state: &mut BotState) {
         }
         job_exec(state, ci, copy.act, &copy.target, &copy.reason);
     }
+    deal_batch(false);
 }
 
 // ---- hooks for the flood lane -----------------------------------------------------
@@ -1279,7 +1331,7 @@ pub fn admin_ban(state: &mut BotState, chan: &str, mask: &str) -> (bool, String)
     if !sticky
         && cset(state, ci, CsetId::DynamicBans) != 0
         && !live_has_ban(&state.chans[ci], mask)
-        && unauth_match(state, ci, mask).0.is_empty()
+        && unauth_match(state, ci, mask, true).0.is_empty()
     {
         return (false, "dynamic".to_string());
     }
@@ -1324,6 +1376,17 @@ fn revenge(state: &mut BotState, ci: usize, prefix: &str) {
 
 // ---- roster events ----------------------------------------------------------------
 
+/// CE-7: an authorised member is about to leave (or take a new hostmask).  A
+/// ban skipped because it also hit them may now kick, so the next ban sweep
+/// is a full one.  An authorised member arriving needs none: it can only stop
+/// kicks, and every ban that is looked at checks all authorised members.
+fn leaving(state: &mut BotState, ci: usize, nick: &str) {
+    let c = &state.chans[ci];
+    if rfind(c, nick).is_some_and(|i| entry_authorised(state, &c.name, &c.roster[i])) {
+        state.chans[ci].enf_all = true;
+    }
+}
+
 pub fn on_join(state: &mut BotState, chan: &str, nuh: &str) {
     let Some(ci) = in_chan(state, chan) else {
         return;
@@ -1333,7 +1396,11 @@ pub fn on_join(state: &mut BotState, chan: &str, nuh: &str) {
         return;
     }
     let c = &mut state.chans[ci];
-    roster_set(c, nick, nuh, false, false, false);
+    if roster_set(c, nick, nuh, false, false, false)
+        && let Some(i) = rfind(c, nick)
+    {
+        c.roster[i].enf_check = true; // CE-7: a JOIN always marks the member
+    }
     c.enf_dirty = true;
     let name = c.name.clone();
     chanflood::event(state, &name, nuh, FloodKind::Join, false);
@@ -1346,6 +1413,7 @@ pub fn on_part(state: &mut BotState, chan: &str, nick: &str) {
     let Some(ci) = channel::find(state, chan) else {
         return;
     };
+    leaving(state, ci, nick);
     let c = &mut state.chans[ci];
     rremove(c, nick);
     c.enf_dirty = true;
@@ -1355,8 +1423,10 @@ pub fn on_quit(state: &mut BotState, nick: &str) {
     if is_me(state, nick) {
         return;
     }
-    for c in &mut state.chans {
-        if c.status == ChanStatus::In && rfind(c, nick).is_some() {
+    for ci in 0..state.chans.len() {
+        if state.chans[ci].status == ChanStatus::In && rfind(&state.chans[ci], nick).is_some() {
+            leaving(state, ci, nick);
+            let c = &mut state.chans[ci];
             rremove(c, nick);
             c.enf_dirty = true;
         }
@@ -1376,6 +1446,9 @@ pub fn on_kick(state: &mut BotState, chan: &str, prefix: Option<&str>, victim: &
     let victim_auth =
         rfind(c, victim).is_some_and(|i| entry_authorised(state, &c.name, &c.roster[i]));
     let name = c.name.clone();
+    if victim_auth {
+        state.chans[ci].enf_all = true; // CE-7: see leaving()
+    }
     recent_ack(state, &name, "kick", victim);
     let c = &mut state.chans[ci];
     rremove(c, victim);
@@ -1397,13 +1470,16 @@ pub fn on_kick(state: &mut BotState, chan: &str, prefix: Option<&str>, victim: &
 pub fn on_nick(state: &mut BotState, old_nick: &str, new_nick: &str) {
     let new_ok = valid_nick(state, new_nick);
     for ci in 0..state.chans.len() {
-        let c = &mut state.chans[ci];
+        let c = &state.chans[ci];
         let Some(e) = (c.status == ChanStatus::In)
             .then(|| rfind(c, old_nick))
             .flatten()
         else {
             continue;
         };
+        // its old hostmask leaves (CE-7)
+        leaving(state, ci, old_nick);
+        let c = &mut state.chans[ci];
         if !new_ok {
             // a nick we cannot track: forget the member rather than keep the
             // old name, which no longer exists
@@ -1425,6 +1501,7 @@ pub fn on_nick(state: &mut BotState, old_nick: &str, new_nick: &str) {
                     c.roster[e].nick = new_nick.to_string();
                     c.roster[e].hostmask = mask.clone();
                     c.roster[e].auth_gen.set(0);
+                    c.roster[e].enf_check = true; // CE-7: the new hostmask is globbed
                     renamed = Some(mask);
                 }
             }
@@ -1433,6 +1510,20 @@ pub fn on_nick(state: &mut BotState, old_nick: &str, new_nick: &str) {
         if let Some(mask) = renamed {
             let name = state.chans[ci].name.clone();
             chanflood::event(state, &name, &mask, FloodKind::Nick, false);
+            // queued nick-targeted jobs follow the member, or a held kick would
+            // miss them (and could hit whoever takes the freed nick; CE-1)
+            for j in state.jobs.iter_mut() {
+                if j.used
+                    && j.chan == name
+                    && matches!(
+                        j.act,
+                        JobAct::Kick | JobAct::Deop | JobAct::Dehalf | JobAct::Reop
+                    )
+                    && irc_eq(&j.target, old_nick)
+                {
+                    j.target = trunc(new_nick, MAX_MEMBER_NICK).to_string();
+                }
+            }
         }
         state.chans[ci].enf_dirty = true;
     }
@@ -1440,9 +1531,12 @@ pub fn on_nick(state: &mut BotState, old_nick: &str, new_nick: &str) {
 
 // ---- MODE events (who did what) ---------------------------------------------------
 
-fn ban_hits_authorised(state: &BotState, ci: usize, mask: &str) -> bool {
+/// `all` = every authorised member; else only the ones marked `enf_check` (CE-7).
+fn ban_hits_authorised(state: &BotState, ci: usize, mask: &str, all: bool) -> bool {
     state.chans[ci].roster.iter().any(|e| {
-        entry_authorised(state, &state.chans[ci].name, e) && auth::wildcard_match(mask, &e.hostmask)
+        (all || e.enf_check)
+            && entry_authorised(state, &state.chans[ci].name, e)
+            && auth::wildcard_match(mask, &e.hostmask)
     })
 }
 
@@ -1476,6 +1570,7 @@ fn on_mode_inner(state: &mut BotState, chan: &str, prefix: Option<&str>, modes: 
     let mut toks = Tok::new(args);
     let mut arg = toks.next(" ");
     let mut adding = true;
+    let cname = state.chans[ci].name.clone();
     for ch in modes.bytes() {
         if ch == b'+' {
             adding = true;
@@ -1495,7 +1590,6 @@ fn on_mode_inner(state: &mut BotState, chan: &str, prefix: Option<&str>, modes: 
             continue;
         }
         // our own acts coming back end their pending window (recent_ack)
-        let cname = state.chans[ci].name.clone();
         if let Some(a) = a.filter(|a| valid_nick(state, a)).filter(|_| ch == b'o') {
             recent_ack(state, &cname, if adding { "reop" } else { "deop" }, a);
         } else if let Some(a) = a
@@ -1523,7 +1617,7 @@ fn on_mode_inner(state: &mut BotState, chan: &str, prefix: Option<&str>, modes: 
             && ch == b'b'
             && let Some(ba) = a.filter(|a| safe_token(a, BAN_MASK_MAX))
         {
-            let victim_auth = ban_hits_authorised(state, ci, ba);
+            let victim_auth = ban_hits_authorised(state, ci, ba, true);
             let name = state.chans[ci].name.clone();
             chanflood::event(state, &name, pfx, FloodKind::Ban, victim_auth);
         }
@@ -1581,7 +1675,7 @@ fn on_mode_inner(state: &mut BotState, chan: &str, prefix: Option<&str>, modes: 
                 && src_unauth
                 && !src_me
                 && safe_token(a, BAN_MASK_MAX)
-                && ban_hits_authorised(state, ci, a)
+                && ban_hits_authorised(state, ci, a, true)
             {
                 revenged = true;
                 revenge(state, ci, pfx);
@@ -1624,30 +1718,43 @@ fn on_mode_inner(state: &mut BotState, chan: &str, prefix: Option<&str>, modes: 
 
 // ---- the state sweep --------------------------------------------------------------
 
-/// The unauthorised members `mask` matches: their nicks (the count is of
-/// all), and whether an authorised member matches it too.  Authorisation is
-/// the roster's cached bit, so this is one wildcard match per member.
-fn unauth_match(state: &BotState, ci: usize, mask: &str) -> (Vec<String>, bool) {
-    let mut hits = Vec::new();
-    let mut auth_hit = false;
-    for e in &state.chans[ci].roster {
-        if entry_authorised(state, &state.chans[ci].name, e) {
-            if !auth_hit && auth::wildcard_match(mask, &e.hostmask) {
-                auth_hit = true;
-            }
-            continue;
-        }
-        if auth::wildcard_match(mask, &e.hostmask) {
-            hits.push(e.nick.clone());
-        }
-    }
+/// The unauthorised members `mask` matches: their roster indices, and whether
+/// an authorised member matches it too.  `all` = every member, else only the
+/// ones marked `enf_check` (CE-7).  The authorised check always looks at
+/// every authorised member, and only once something matched.  Authorisation
+/// is the roster's cached bit, so this is one wildcard match per member
+/// looked at.
+fn unauth_match(state: &BotState, ci: usize, mask: &str, all: bool) -> (Vec<usize>, bool) {
+    let c = &state.chans[ci];
+    let hits: Vec<usize> = c
+        .roster
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            (all || e.enf_check)
+                && !entry_authorised(state, &c.name, e)
+                && auth::wildcard_match(mask, &e.hostmask)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let auth_hit = !hits.is_empty() && ban_hits_authorised(state, ci, mask, true);
     (hits, auth_hit)
 }
 
 /// Queue kicks for the matched members, at most ENF_KICKS_PER_SWEEP per
 /// channel per ban sweep; one whose KICK is still pending does not count.
-fn sweep_kicks(state: &mut BotState, ci: usize, hits: &[String], reason: &str, kicks: &mut usize) {
-    for nk in hits.iter().take(MAX_ROSTER_SIZE) {
+/// Every matched member keeps its CE-7 mark for the next sweep (`enf_retry`):
+/// the ones past the cap, a pending or refused KICK, a holder that died.
+fn sweep_kicks(state: &mut BotState, ci: usize, hits: &[usize], reason: &str, kicks: &mut usize) {
+    let nicks: Vec<String> = hits
+        .iter()
+        .take(MAX_ROSTER_SIZE)
+        .map(|&i| {
+            state.chans[ci].roster[i].enf_retry = true;
+            state.chans[ci].roster[i].nick.clone()
+        })
+        .collect();
+    for nk in &nicks {
         if *kicks >= ENF_KICKS_PER_SWEEP {
             break;
         }
@@ -1660,6 +1767,11 @@ fn sweep_kicks(state: &mut BotState, ci: usize, hits: &[String], reason: &str, k
     }
 }
 
+/// The ban steps of the sweep.  CE-7: a ban or a member is globbed only when
+/// it is marked (a new ban, a member who joined / was renamed / has a new
+/// hostmask, a match still waiting for its kick or unban) unless the channel
+/// wants a full pass (`enf_all`: backstop, own +o, 315, 368, settings or auth
+/// change, an authorised member leaving).  With nothing marked no glob runs.
 fn ban_sweep(state: &mut BotState, ci: usize, t: i64) {
     if !state.chans[ci].ban_list_known {
         return;
@@ -1668,27 +1780,41 @@ fn ban_sweep(state: &mut BotState, ci: usize, t: i64) {
     let protect = cset(state, ci, CsetId::ProtectOps) != 0;
     let enforce = cset(state, ci, CsetId::EnforceBans) != 0;
     let dyn_bans = cset(state, ci, CsetId::DynamicBans) != 0;
-    let idle = cset(state, ci, CsetId::BanIdle) * 60;
     let mut kicks = 0usize;
+    let ag = auth_epoch(state);
+    if state.chans[ci].enf_auth_gen != ag {
+        state.chans[ci].enf_auth_gen = ag;
+        state.chans[ci].enf_all = true;
+    }
+    let all = state.chans[ci].enf_all;
+    let anym = all || state.chans[ci].roster.iter().any(|e| e.enf_check);
 
-    // (a) bans on the channel that match an authorised member (section 6.2 step 5)
+    // (a) bans on the channel that match an authorised member (section 6.2
+    // step 5): a marked ban against every authorised member, the rest against
+    // the marked ones
     if protect {
-        let masks: Vec<String> = state.chans[ci]
+        let masks: Vec<(String, bool)> = state.chans[ci]
             .bans
             .iter()
-            .map(|b| b.mask.clone())
+            .map(|b| (b.mask.clone(), all || b.enf_check))
             .collect();
-        for m in masks {
-            if m.len() > BAN_MASK_MAX {
+        for (m, ball) in masks {
+            if m.len() > BAN_MASK_MAX || (!ball && !anym) {
                 continue;
             }
-            if ban_hits_authorised(state, ci, &m) {
+            if ban_hits_authorised(state, ci, &m, ball) {
+                // until it is gone
+                if let Some(b) = state.chans[ci].bans.iter_mut().find(|b| b.mask == m) {
+                    b.enf_retry = true;
+                }
                 job_submit(state, ci, JobAct::Unban, &m, "protectops");
             }
         }
     }
 
-    // (b) the network list for this channel; permanent first, oldest first:
+    // (b) the network list for this channel (records carry no mark: a new or
+    // changed one moves cfg_gen, which makes this a full pass); banidle lifts
+    // are minute_sweep's (banidle_sweep).  Permanent first, oldest first:
     // they win the room when the list is full
     let mut recs: Vec<crate::state::CfgBan> =
         chancfg::bans_for(state, &name, MAX_BANS_PER_CHAN + MAX_GLOBAL_BANS)
@@ -1698,7 +1824,7 @@ fn ban_sweep(state: &mut BotState, ci: usize, t: i64) {
     recs.sort_by_key(|r| (r.expires != 0, r.ts));
     let mut room = state.isup.ban_cap() as i64 - state.chans[ci].bans.len() as i64;
     for r in &recs {
-        if !safe_token(&r.mask, BAN_MASK_MAX) {
+        if !safe_mask(&r.mask, BAN_MASK_MAX) {
             continue;
         }
         let sticky = r.flags.contains('s');
@@ -1708,9 +1834,12 @@ fn ban_sweep(state: &mut BotState, ci: usize, t: i64) {
         if tr.checked_at != 0 && t - tr.checked_at < 60 && !tr.overlap_ok {
             continue; // known to hit a bot / operator: neither set nor kick
         }
-        let last_match = tr.last_match;
         let live = live_has_ban(&state.chans[ci], &r.mask);
-        let (hits, _) = unauth_match(state, ci, &r.mask);
+        let hits = if anym {
+            unauth_match(state, ci, &r.mask, all).0
+        } else {
+            Vec::new()
+        };
         let matched = !hits.is_empty();
         if matched {
             state.ban_track[ti].last_match = t;
@@ -1737,12 +1866,8 @@ fn ban_sweep(state: &mut BotState, ci: usize, t: i64) {
                 }
             }
         }
-        if !keep {
-            if matched && !live {
-                job_submit(state, ci, JobAct::BanMask, &r.mask, &r.reason);
-            } else if live && !matched && idle > 0 && t - last_match >= idle {
-                job_submit(state, ci, JobAct::Unban, &r.mask, "banidle");
-            }
+        if !keep && matched && !live {
+            job_submit(state, ci, JobAct::BanMask, &r.mask, &r.reason);
         }
         if matched {
             let why = if r.reason.is_empty() {
@@ -1775,23 +1900,77 @@ fn ban_sweep(state: &mut BotState, ci: usize, t: i64) {
 
     // (d) +enforcebans: anyone's ban kicks the unauthorised members it matches,
     // except a ban that also hits an authorised member: step (a) takes that one
-    // off, and it must not be used to kick in the meantime
+    // off, and it must not be used to kick in the meantime.  A marked ban is
+    // globbed against every member, the rest against the marked ones.
     if enforce {
-        let masks: Vec<String> = state.chans[ci]
+        let masks: Vec<(String, bool)> = state.chans[ci]
             .bans
             .iter()
-            .map(|b| b.mask.clone())
+            .map(|b| (b.mask.clone(), all || b.enf_check))
             .collect();
-        for m in masks {
-            if !safe_token(&m, BAN_MASK_MAX) {
+        for (m, ball) in masks {
+            if !safe_mask(&m, BAN_MASK_MAX) || (!ball && !anym) {
                 continue;
             }
-            let (hits, auth_hit) = unauth_match(state, ci, &m);
+            let (hits, auth_hit) = unauth_match(state, ci, &m, ball);
             if hits.is_empty() || auth_hit {
                 continue;
             }
             sweep_kicks(state, ci, &hits, "banned", &mut kicks);
         }
+    }
+
+    // the marks are spent; a match still waiting keeps its own
+    let c = &mut state.chans[ci];
+    for e in &mut c.roster {
+        e.enf_check = e.enf_retry;
+        e.enf_retry = false;
+    }
+    for b in &mut c.bans {
+        b.enf_check = b.enf_retry;
+        b.enf_retry = false;
+    }
+    c.enf_all = false;
+}
+
+/// +dynamicbans / banidle (CE-7: moved from ban_sweep (b) to the minute): a
+/// dynamic ban that is set and has matched no unauthorised member for banidle
+/// minutes is lifted.  A member still matching it carries a mark, and each ban
+/// sweep refreshes last_match; one glob of the record guards the lift.
+fn banidle_sweep(state: &mut BotState, ci: usize, t: i64) {
+    if !state.chans[ci].i_am_opped
+        || !state.chans[ci].ban_list_known
+        || cset(state, ci, CsetId::DynamicBans) == 0
+    {
+        return;
+    }
+    let idle = cset(state, ci, CsetId::BanIdle) * 60;
+    if idle <= 0 {
+        return;
+    }
+    let name = state.chans[ci].name.clone();
+    let masks: Vec<String> = chancfg::bans_for(state, &name, MAX_BANS_PER_CHAN + MAX_GLOBAL_BANS)
+        .into_iter()
+        .filter(|r| safe_mask(&r.mask, BAN_MASK_MAX) && !r.flags.contains('s'))
+        .map(|r| r.mask.clone())
+        .collect();
+    for m in masks {
+        if !live_has_ban(&state.chans[ci], &m) {
+            continue;
+        }
+        let ti = track_get(state, &name, &m, t);
+        let tr = &state.ban_track[ti];
+        if tr.checked_at != 0 && t - tr.checked_at < 60 && !tr.overlap_ok {
+            continue;
+        }
+        if t - tr.last_match < idle {
+            continue;
+        }
+        if !unauth_match(state, ci, &m, true).0.is_empty() {
+            state.ban_track[ti].last_match = t;
+            continue;
+        }
+        job_submit(state, ci, JobAct::Unban, &m, "banidle");
     }
 }
 
@@ -1826,6 +2005,7 @@ fn chan_sweep(state: &mut BotState, ci: usize, t: i64) {
     // +bitch: unauthorised ops already there when we got ops / settings changed
     if state.chans[ci].enf_ops_check {
         state.chans[ci].enf_ops_check = false;
+        state.chans[ci].enf_all = true; // CE-7: own +o, 315, settings change
         if cset(state, ci, CsetId::Bitch) != 0 {
             let has_h = state.isup.prefix_modes.contains('h');
             let todo: Vec<(String, bool, bool)> = state.chans[ci]
@@ -1834,6 +2014,7 @@ fn chan_sweep(state: &mut BotState, ci: usize, t: i64) {
                 .filter(|e| !entry_authorised(state, &state.chans[ci].name, e))
                 .map(|e| (e.nick.clone(), e.is_op, e.is_halfop))
                 .collect();
+            deal_batch(true);
             for (nk, op, half) in todo {
                 if op {
                     job_submit(state, ci, JobAct::Deop, &nk, "bitch");
@@ -1842,6 +2023,7 @@ fn chan_sweep(state: &mut BotState, ci: usize, t: i64) {
                     job_submit(state, ci, JobAct::Dehalf, &nk, "bitch");
                 }
             }
+            deal_batch(false);
         }
     }
     if cset(state, ci, CsetId::EnforceModes) != 0 && state.chans[ci].live_known {
@@ -1877,6 +2059,11 @@ fn minute_sweep(state: &mut BotState, t: i64) {
             chancfg::bot_ban(state, &b.chan, &b.mask, 0, None, None, true);
         }
         i += 1;
+    }
+    for ci in 0..state.chans.len() {
+        if state.chans[ci].is_managed && state.chans[ci].status == ChanStatus::In {
+            banidle_sweep(state, ci, t);
+        }
     }
     // idle clocks of bans that are gone from every list
     let mut i = 0;
@@ -1914,6 +2101,11 @@ fn tick_inner(state: &mut BotState) {
         if all {
             c.enf_dirty = true;
             c.enf_ops_check = true;
+        }
+        if ms - c.enf_full_ms >= ENF_FULL_SECS * 1000 {
+            c.enf_full_ms = ms; // CE-7 backstop
+            c.enf_all = true;
+            c.enf_dirty = true;
         }
         let due = ms - c.enf_last_sweep_ms >= ENF_SWEEP_SECS * 1000;
         if (c.enf_dirty && ms - c.enf_last_sweep_ms >= ENF_RESWEEP_MS) || due {
@@ -2054,6 +2246,8 @@ mod tests {
             mask: mask.into(),
             setter: "x".into(),
             when: 0,
+            enf_check: true,
+            enf_retry: false,
         });
     }
 
@@ -2093,6 +2287,72 @@ mod tests {
     }
 
     #[test]
+    fn ce7_marks_scope_the_sweep() {
+        let mut st = chan_state(&[
+            ("bob".into(), "bob!u@ok.host".into()),
+            ("eve".into(), "eve!u@other.host".into()),
+            ("mallory".into(), "mallory!u@other.host".into()),
+        ]);
+        add_live_ban(&mut st, "*!*@evil.host");
+        add_live_ban(&mut st, "badnick!*@ok.host");
+        let t = now();
+        ban_sweep(&mut st, 0, t);
+        assert_eq!(st.chans[0].enf_auth_gen, auth_epoch(&st));
+        assert!(queued_kicks(&st).is_empty());
+        assert!(st.chans[0].bans.iter().all(|b| !b.enf_check));
+        assert!(st.chans[0].roster.iter().all(|e| !e.enf_check));
+
+        // Simulate a replayed JOIN with an unchanged mask. Only the JOIN
+        // handler marks it. The unannounced change for eve stays unmarked.
+        let mi = rfind(&st.chans[0], "mallory").unwrap();
+        let ei = rfind(&st.chans[0], "eve").unwrap();
+        st.chans[0].roster[mi].hostmask = "mallory!u@evil.host".into();
+        st.chans[0].roster[ei].hostmask = "eve!u@evil.host".into();
+        on_join(&mut st, "#c", "mallory!u@evil.host");
+        assert!(!st.chans[0].enf_all);
+        ban_sweep(&mut st, 0, t);
+        assert_eq!(queued_kicks(&st), ["KICK #c mallory :banned\r\n"]);
+
+        on_nick(&mut st, "bob", "badnick");
+        assert!(!st.chans[0].enf_all);
+        ban_sweep(&mut st, 0, t);
+        assert_eq!(
+            queued_kicks(&st),
+            ["KICK #c mallory :banned\r\n", "KICK #c badnick :banned\r\n"]
+        );
+
+        // The IRC MODE path updates the live ban before calling enforcement.
+        chanlive::apply(&mut st, 0, "+b", "eve!*@evil.host", false);
+        on_mode(&mut st, "#c", Some("server"), "+b", "eve!*@evil.host");
+        assert!(!st.chans[0].enf_all);
+        ban_sweep(&mut st, 0, t);
+        assert_eq!(
+            queued_kicks(&st),
+            [
+                "KICK #c mallory :banned\r\n",
+                "KICK #c badnick :banned\r\n",
+                "KICK #c eve :banned\r\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn ce7_authorised_member_leaving_frees_the_ban() {
+        // the ban hits alice (authorised) too: nobody is kicked
+        let mut st = chan_state(&members());
+        add_live_ban(&mut st, "*!*@*.host");
+        let t = now();
+        ban_sweep(&mut st, 0, t);
+        assert!(queued_kicks(&st).is_empty());
+        assert!(!st.chans[0].roster.iter().any(|e| e.enf_check));
+        // alice leaves: the next sweep is a full one and mallory goes
+        on_part(&mut st, "#c", "alice");
+        assert!(st.chans[0].enf_all);
+        ban_sweep(&mut st, 0, t);
+        assert_eq!(queued_kicks(&st), ["KICK #c mallory :banned\r\n"]);
+    }
+
+    #[test]
     fn pending_kick_is_not_repeated_until_echoed() {
         let mut st = chan_state(&members());
         add_live_ban(&mut st, "*!*@evil.host");
@@ -2122,14 +2382,14 @@ mod tests {
         assert!(valid_nick(&st, "ninechars"));
         assert!(!valid_nick(&st, "tencharsss"));
         isupport_nicklen_for_test(&mut st, 100);
-        assert!(valid_nick(&st, &"n".repeat(31)));
-        assert!(!valid_nick(&st, &"n".repeat(32)));
+        assert!(valid_nick(&st, &"n".repeat(MAX_MEMBER_NICK - 1)));
+        assert!(!valid_nick(&st, &"n".repeat(MAX_MEMBER_NICK)));
         assert!(!valid_nick(&st, "bad nick"));
-        // a roster takes 31-byte nicks, not 32
+        // a roster takes MAX_MEMBER_NICK-1 byte nicks, not MAX_MEMBER_NICK
         let mut c = Chan::default();
         assert!(roster_set(
             &mut c,
-            &"n".repeat(31),
+            &"n".repeat(MAX_MEMBER_NICK - 1),
             "n!u@h",
             false,
             false,
@@ -2137,17 +2397,20 @@ mod tests {
         ));
         assert!(!roster_set(
             &mut c,
-            &"n".repeat(32),
+            &"n".repeat(MAX_MEMBER_NICK),
             "n!u@h",
             false,
             false,
             false
         ));
         assert_eq!(
-            nuh_nick(&format!("{}!u@h", "n".repeat(31))).map(str::len),
-            Some(31)
+            nuh_nick(&format!("{}!u@h", "n".repeat(MAX_MEMBER_NICK - 1))).map(str::len),
+            Some(MAX_MEMBER_NICK - 1)
         );
-        assert_eq!(nuh_nick(&format!("{}!u@h", "n".repeat(32))), None);
+        assert_eq!(
+            nuh_nick(&format!("{}!u@h", "n".repeat(MAX_MEMBER_NICK))),
+            None
+        );
     }
 
     fn isupport_nicklen_for_test(st: &mut BotState, n: i32) {
@@ -2186,9 +2449,15 @@ mod tests {
         });
         st.auth_fp_ms.set(st.auth_fp_ms.get() - 201);
         assert!(entry_authorised(&st, "#c", &e));
-        // a config generation change retires the cache at once
-        st.trusted_bots.clear();
+        // a chancfg change alone keeps the cache (RCE-A2: not an input)
+        let g = st.auth_gen.get();
         st.cfg_gen += 1;
+        st.auth_fp_ms.set(st.auth_fp_ms.get() - 201);
+        assert!(entry_authorised(&st, "#c", &e));
+        assert_eq!(st.auth_gen.get(), g);
+        // a removed record is seen at the next fingerprint
+        st.trusted_bots.clear();
+        st.auth_fp_ms.set(st.auth_fp_ms.get() - 201);
         assert!(!entry_authorised(&st, "#c", &e));
         // a hostmask change (roster_set) forgets the verdict
         assert_eq!(st.chans[0].roster[0].auth_gen.get(), 0);

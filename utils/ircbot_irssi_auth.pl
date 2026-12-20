@@ -158,7 +158,7 @@ sub cryptx_hint {
 # replies with a NOTICE "~A2K <b64>" carrying its own public key, sealed
 # (X25519 ECDH + HKDF-SHA256 + AES-256-GCM) to your X25519 key and bound to
 # that request's ts:nonce.  Once that lockbox is opened and cached, every
-# admin command travels as a fresh "~A2 <b64>" PRIVMSG: a per-command X25519
+# admin command travels as a fresh "~A2S <b64>" PRIVMSG: a per-command X25519
 # ephemeral key is mixed with your static key so the bot can both decrypt and
 # authenticate the sender.  ~A2K notices are protocol traffic and are always
 # hidden from the chat window.
@@ -198,12 +198,11 @@ sub cryptx_hint {
 # Three wrong passphrases in a row lock the prompt for 30 s.  Changing
 # bot_auth_keyfile or bot_auth_passwd_expire locks the key.
 #
-# Sealed replies (on by default): commands go out as "~A2S <b64>", which asks
-# the bot to seal its answers too ("~A2R <b64>", only this command's sender
-# can open them).  They are shown in place, decrypted, behind a lock marker:
+# Sealed replies, always: commands go out as "~A2S <b64>", which has the bot
+# seal its answers too ("~A2R <b64>", only this command's sender can open
+# them).  Bots refuse the plain-reply ~A2 frame since 2.5.7.  Replies are
+# shown in place, decrypted, behind a lock marker:
 #   /set bot_auth_sealed_marker <text>     (default U+1F512; empty = no marker)
-#   /set bot_auth_sealed_replies OFF       (plain ~A2 / plaintext replies, for
-#                                           bots older than ~A2S)
 # A marked line provably came from the bot; an unmarked "reply" did not go
 # through this protection.
 #
@@ -219,12 +218,12 @@ sub cryptx_hint {
 # against that bot's own 'status' output or the hub console's 'bot list' before
 # trusting it for the first time.
 
-our $VERSION = '6.2.3';
+our $VERSION = '6.3.0';
 our %IRSSI = (
     authors     => 'rclemens',
     contact     => '',
     name        => 'Bot Authenticator (v2 / key-based, passwordless)',
-    description => 'Sends ~A2 admin commands to ircbot via Curve25519 + AES-256-GCM. No passwords.',
+    description => 'Sends ~A2S admin commands to ircbot via Curve25519 + AES-256-GCM. No passwords.',
     license     => 'Public Domain',
 );
 
@@ -587,15 +586,15 @@ sub open_lockbox {
 }
 
 # Build one sealed command.  $bot_pub64 is the bot's raw 64-byte combined
-# public key (as returned by open_lockbox).  With $sealed it is a ~A2S frame
-# (the bot then seals its replies, §4.7) and, in list context, the reply key
+# public key (as returned by open_lockbox).  It is a ~A2S frame (the bot
+# seals its replies, §4.7) and, in list context, the reply key
 # HKDF(same ikm, eph_pub, "ircbot-A2R-v1" || my_x || bot_x) comes back too:
-# ($line, $reply_key).  Otherwise a ~A2 frame.  Dies with a one-line message
+# ($line, $reply_key).  Dies with a one-line message
 # if the command must be refused (control byte, or the finished line would
 # exceed the 400-char budget).
 sub build_command {
-    my ($key, $bot_pub64, $botnick, $mynick, $command, $sealed) = @_;
-    my $label = $sealed ? 'ircbot-A2S-v1' : 'ircbot-A2-v1';
+    my ($key, $bot_pub64, $botnick, $mynick, $command) = @_;
+    my $label = 'ircbot-A2S-v1';
 
     die "command contains a control character\n" if $command =~ /[\x00-\x1f\x7f]/;
 
@@ -625,10 +624,8 @@ sub build_command {
 
     my $info = $label . $key->{x_pub} . $bot_x_pub;
     my $kmat = Crypt::KeyDerivation::hkdf($dh1 . $dh2, $eph_pub, 'SHA256', 32, $info);
-    my $rk = $sealed
-        ? Crypt::KeyDerivation::hkdf($dh1 . $dh2, $eph_pub, 'SHA256', 32,
-                                     'ircbot-A2R-v1' . $key->{x_pub} . $bot_x_pub)
-        : undef;
+    my $rk = Crypt::KeyDerivation::hkdf($dh1 . $dh2, $eph_pub, 'SHA256', 32,
+                                        'ircbot-A2R-v1' . $key->{x_pub} . $bot_x_pub);
     substr($dh1, 0, length($dh1), "\0" x length($dh1));
     substr($dh2, 0, length($dh2), "\0" x length($dh2));
 
@@ -640,7 +637,7 @@ sub build_command {
     substr($kmat, 0, length($kmat), "\0" x length($kmat));
 
     my $frame = $eph_pub . $iv . $ct . $tag;
-    my $line  = ($sealed ? '~A2S ' : '~A2 ') . encode_base64($frame, '');
+    my $line  = '~A2S ' . encode_base64($frame, '');
     if (length($line) > 400) {
         substr($rk, 0, length($rk), "\0" x length($rk)) if defined $rk;
         die "command is too long (" . length($line) . " > 400 chars on the wire)\n";
@@ -1155,8 +1152,7 @@ sub _dcc_chat {
 
 # A command goes down the bot's DCC chat when one is open, else by PRIVMSG.
 # On the chat the bot takes the sender nick to be the one that asked for it.
-# With bot_auth_sealed_replies (the default) it is a ~A2S frame and the reply
-# key is kept to open the answers.  Returns true once sent.
+# It is a ~A2S frame and the reply key is kept to open the answers.  Returns true once sent.
 sub _send_command {
     my ($server, $bot_nick, $mynick, $key, $bot_pub64, $command_line) = @_;
     my $ck  = _ck($server->{tag}, $bot_nick);
@@ -1168,9 +1164,8 @@ sub _send_command {
 
 sub _seal_and_send {
     my ($ck, $server, $dcc, $bot_nick, $as, $key, $bot_pub64, $command_line) = @_;
-    my $sealed = Irssi::settings_get_bool('bot_auth_sealed_replies');
     my ($line, $rk) = eval {
-        build_command($key, $bot_pub64, $bot_nick, $as, $command_line, $sealed) };
+        build_command($key, $bot_pub64, $bot_nick, $as, $command_line) };
     if ($@) {
         (my $e = $@) =~ s/\n\z//;
         Irssi::print("bot_auth: $e");
@@ -1460,7 +1455,6 @@ eval { require Irssi::TextUI; 1 };   # gui_input_set for the passphrase prompt
 eval {
     Irssi::settings_add_str('bot_auth', 'bot_auth_keyfile', '');
     Irssi::settings_add_str('bot_auth', 'bot_auth_pinfile', '');
-    Irssi::settings_add_bool('bot_auth', 'bot_auth_sealed_replies', 1);
     Irssi::settings_add_str('bot_auth', 'bot_auth_sealed_marker', "\xF0\x9F\x94\x92");  # U+1F512
     Irssi::settings_add_str('bot_auth', 'bot_auth_passwd_expire', '1h');
     sig_setup_changed();
@@ -1479,7 +1473,7 @@ eval {
     Irssi::signal_add_first('send text', \&sig_send_text);
     Irssi::timeout_add(5000, \&timer_check, undef);
 
-    Irssi::print("Bot Authenticator v$VERSION (~A2 / key-based, passwordless) loaded.");
+    Irssi::print("Bot Authenticator v$VERSION (~A2S / key-based, sealed replies) loaded.");
     if ($CRYPTX_OK) {
         Irssi::print("bot_auth: CryptX $CRYPTX_FROM"
                    . (scrypt_ok() ? '' : ' (no native scrypt: a passphrase key takes 90 s+ '

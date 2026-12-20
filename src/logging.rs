@@ -9,9 +9,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use crate::consts::*;
 use crate::cstr::trunc;
 use crate::state::Isupport;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-pub struct LogRing {
+struct LogRing {
     pub entries: Vec<String>,
     pub idx: usize,
 }
@@ -27,7 +27,7 @@ pub struct Logger {
 }
 
 /// Ring index for a level flag (get_log_index).
-pub fn level_index(flag: u32) -> Option<usize> {
+fn level_index(flag: u32) -> Option<usize> {
     match flag {
         L_MSG => Some(0),
         L_CTCP => Some(1),
@@ -42,25 +42,32 @@ pub fn level_index(flag: u32) -> Option<usize> {
 /// Callers' trailing newlines are dropped, and any control byte left is
 /// logged data, not layout: shown as '?', a CR/LF cannot forge a second entry
 /// or split getlog's PRIVMSG.
-fn clean(msg: &str) -> String {
-    trunc(msg, MAX_LOG_LINE_LEN - 40)
-        .trim_end_matches(['\n', '\r'])
-        .chars()
-        .map(|c| {
-            if (c as u32) < 0x20 || c as u32 == 0x7f {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect()
+///
+/// Zeroizing and sized once (each char maps to itself or a one-byte '?', so
+/// the result never outgrows the input): a raw line's channel key is not
+/// left in a freed regrowth block (RLG-1).
+fn clean(msg: &str) -> Zeroizing<String> {
+    let src = trunc(msg, MAX_LOG_LINE_LEN - 40).trim_end_matches(['\n', '\r']);
+    let mut out = Zeroizing::new(String::with_capacity(src.len()));
+    out.extend(src.chars().map(|c| {
+        // C0, DEL, the C1 controls U+0080-U+009F (CSI, OSC) and the bidi
+        // controls U+200E/F, U+202A-E, U+2066-9, each to one '?' (LG-1)
+        if (c as u32) < 0x20
+            || matches!(c as u32, 0x7f..=0x9f | 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069)
+        {
+            '?'
+        } else {
+            c
+        }
+    }));
+    out
 }
 
 /// Channel keys in a raw IRC line, masked: the key list of a JOIN and the
 /// argument of each k in a MODE or a 324 (RPL_CHANNELMODEIS), found with the
 /// server's ISUPPORT argument table so "+lk 20 key" masks the right one.
 /// Everything else is copied as is.
-pub fn mask_keys(isup: &Isupport, line: &str) -> String {
+fn mask_keys(isup: &Isupport, line: &str) -> String {
     mask_line(isup, line, 0)
 }
 
@@ -80,7 +87,24 @@ fn raw_quote(line: &str) -> Option<usize> {
 /// bot's own getlog raw reply, which would otherwise write the ring's keys
 /// into the file).
 fn mask_line(isup: &Isupport, line: &str, depth: u32) -> String {
-    let tok: Vec<&str> = line.split(' ').filter(|s| !s.is_empty()).take(64).collect();
+    let mut tok: Vec<&str> = Vec::new();
+    let mut rest = ""; // what follows the 64th token, kept verbatim (LG-2)
+    let mut pos = 0;
+    while pos < line.len() {
+        if tok.len() == 64 {
+            rest = &line[pos..];
+            break;
+        }
+        let tail = &line[pos..];
+        let skip = tail.len() - tail.trim_start_matches(' ').len();
+        if skip == tail.len() {
+            break;
+        }
+        let st = pos + skip;
+        let len = line[st..].find(' ').unwrap_or(line.len() - st);
+        tok.push(&line[st..st + len]);
+        pos = st + len;
+    }
     let n = tok.len();
     let mut mask = vec![false; n];
     let i = usize::from(n > 0 && tok[0].starts_with(':'));
@@ -132,7 +156,7 @@ fn mask_line(isup: &Isupport, line: &str, depth: u32) -> String {
             format!("{colon}{}", keys.join(","))
         })
         .collect();
-    out.join(" ")
+    format!("{}{rest}", out.join(" "))
 }
 
 fn local_time_str() -> String {
@@ -168,13 +192,16 @@ impl Logger {
     /// sent, for an admin's getlog; LOGFILE gets its channel keys masked
     /// (L1b).
     pub fn log_raw(&self, isup: &Isupport, tag: &str, line: &str) {
-        let ring = Zeroizing::new(format!("{tag}{line}"));
+        // sized once: the line may hold a channel key (RLG-1)
+        let mut ring = Zeroizing::new(String::with_capacity(tag.len() + line.len()));
+        ring.push_str(tag);
+        ring.push_str(line);
         if self.level & L_RAW == 0 {
             // ring only: nothing reaches the file
             self.write(L_RAW, &ring, None);
             return;
         }
-        let masked = Zeroizing::new(format!("{tag}{}", mask_keys(isup, &clean(line))));
+        let masked = Zeroizing::new(format!("{tag}{}", mask_keys(isup, clean(line).as_str())));
         self.write(L_RAW, &ring, Some(&masked));
     }
 
@@ -182,15 +209,25 @@ impl Logger {
     /// masked copy of it, else `msg` itself -- to LOGFILE.
     fn write(&self, flag: u32, msg: &str, file: Option<&str>) {
         let time_buf = local_time_str();
-        let full = format!("[{time_buf}] {}", clean(msg));
-        let full = trunc(&full, MAX_LOG_LINE_LEN).to_string();
+        // Zeroizing and sized once, cut in place (a raw line's key, RLG-1)
+        let body = clean(msg);
+        let mut full = Zeroizing::new(String::with_capacity(time_buf.len() + 3 + body.len()));
+        full.push('[');
+        full.push_str(&time_buf);
+        full.push_str("] ");
+        full.push_str(&body);
+        drop(body);
+        let keep = trunc(&full, MAX_LOG_LINE_LEN).len();
+        full.truncate(keep);
 
         if let Some(i) = level_index(flag)
             && let Ok(mut rings) = self.rings.try_borrow_mut()
         {
             let r = &mut rings[i];
             let at = r.idx;
-            r.entries[at] = full.clone();
+            // the evicted entry may hold a raw line's key: wipe it first
+            r.entries[at].zeroize();
+            r.entries[at] = (*full).clone();
             r.idx = (at + 1) % LOG_BUFFER_LINES;
         }
 
@@ -242,11 +279,11 @@ impl Logger {
         }
         match file {
             Some(m) => {
-                let line = format!("[{time_buf}] {}", clean(m));
+                let line = format!("[{time_buf}] {}", clean(m).as_str());
                 let _ = writeln!(f, "{}", trunc(&line, MAX_LOG_LINE_LEN));
             }
             None => {
-                let _ = writeln!(f, "{full}");
+                let _ = writeln!(f, "{}", full.as_str());
             }
         }
     }
@@ -277,14 +314,23 @@ macro_rules! logm {
 pub fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let what = info.to_string().replace(['\r', '\n'], " ");
+        // CR/LF to a space as before, then clean(): no ESC, C1 or bidi
+        // control from data a panic message quotes reaches LOGFILE (RLG-3)
+        let what = clean(&info.to_string().replace(['\r', '\n'], " "));
         if let Ok(mut f) = OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
             .open(LOGFILE)
         {
-            let _ = writeln!(f, "[FATAL] {} - bot terminating.", trunc(&what, 400));
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let _ = writeln!(
+                f,
+                "[FATAL] t={t} {} - bot terminating.",
+                trunc(what.as_str(), 400)
+            );
         }
         prev(info);
     }));
@@ -293,6 +339,16 @@ pub fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_keeps_text_past_64_tokens() {
+        let isup = Isupport::default();
+        let long: Vec<String> = (0..70).map(|i| format!("w{i}")).collect();
+        let line = long.join(" ");
+        assert_eq!(mask_keys(&isup, &line), line);
+        let sp = format!("{line}  ");
+        assert_eq!(mask_keys(&isup, &sp), sp);
+    }
 
     #[test]
     fn mask_keys_in_raw_lines() {

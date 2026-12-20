@@ -19,7 +19,7 @@ use crate::consts::*;
 use crate::cstr::{irc_eq, now, trunc_string};
 use crate::state::{
     BotState, CS_COUNT, CfgBan, Chan, ChanSettings, CsetId, FL_CHAN_COUNT, FL_COUNT, FloodKind,
-    FloodSpec, lww_accepts, lww_next_ts,
+    FloodSpec, lww_accepts_tail, lww_next_ts,
 };
 use crate::{channel, field_codec, hub_client, logm};
 
@@ -130,8 +130,10 @@ pub fn valid_chan_name(s: &str) -> bool {
     if b.len() < 2 || b.len() >= MAX_CHAN || (b[0] != b'#' && b[0] != b'&') {
         return false;
     }
+    // ':' refused since AC-4 (RFC 2812): an oper can be bound to every
+    // managed channel
     b.iter()
-        .all(|&c| c > 0x20 && c != 0x7f && c != b',' && c != b'|')
+        .all(|&c| c > 0x20 && c != 0x7f && c != b',' && c != b'|' && c != b':')
 }
 
 /// The modes field: printable ASCII only (letters, signs, spaces, a limit).
@@ -143,7 +145,10 @@ fn valid_modes_field(s: &str) -> bool {
 
 /// Parse a settings field into the overrides it names.  Too long a field
 /// parses to nothing.
-pub fn parse_settings(s: &str, net: bool) -> ChanSettings {
+fn parse_settings(s: &str, net: bool) -> ChanSettings {
+    // C| and D| settings share one cap today; the assertion keeps the single
+    // check honest if one of them ever changes (CC-4).
+    const _: () = assert!(C_SETTINGS_MAX == D_SETTINGS_MAX);
     let mut out = ChanSettings::default();
     if s.len() > C_SETTINGS_MAX {
         return out;
@@ -263,14 +268,29 @@ fn add_op(f: &str) -> Option<bool> {
     }
 }
 
+/// A channel field as the line carries it (still escaped): decode it, then
+/// apply the name rules to the RAW name, so the MAX_CHAN limit is not charged
+/// for the escape bytes (review CC-1).  None when it is not a valid name.
+fn chan_field(f: &str) -> Option<String> {
+    if f.is_empty() || f.len() > 3 * MAX_CHAN - 1 {
+        return None;
+    }
+    let name = field_codec::unescape(f);
+    valid_chan_name(&name).then(|| name.into_owned())
+}
+
 // ---- C| -----------------------------------------------------------------------------
 
 /// Apply the body of a C| line under LWW.  True when the stored record
 /// changed.
 pub fn apply_c_line(state: &mut BotState, data: &str) -> bool {
-    if data.len() > C_LINE_MAX {
+    // data + "C|" + "\n" must format: LINE_MAX - 2 (review RCC-1)
+    if data.len() > C_LINE_MAX - 2 {
         return false;
     }
+    // Up to 6 fields are split and a 6th (anything after ts) is ignored on
+    // purpose: room for a later field and for a trailing '|' (review
+    // 2026-12-13 CC-5).
     let f = split_pipes(data, 6);
     if f.len() < 5 {
         return false;
@@ -278,15 +298,12 @@ pub fn apply_c_line(state: &mut BotState, data: &str) -> bool {
     let (Some(add), Some(ts)) = (add_op(f[3]), parse_ll(f[4])) else {
         return false;
     };
-    if !valid_chan_name(f[0])
-        || !valid_modes_field(f[1])
-        || f[2].len() > C_SETTINGS_MAX
-        || !plain_text(f[2])
-        || ts <= 0
-    {
+    let Some(name) = chan_field(f[0]) else {
+        return false;
+    };
+    if !valid_modes_field(f[1]) || f[2].len() > C_SETTINGS_MAX || !plain_text(f[2]) || ts <= 0 {
         return false;
     }
-    let name = field_codec::unescape(f[0]);
     let ci = match channel::find(state, &name) {
         Some(ci) => ci,
         None => {
@@ -305,7 +322,15 @@ pub fn apply_c_line(state: &mut BotState, data: &str) -> bool {
         }
     };
     let c = &mut state.chans[ci];
-    if !lww_accepts(ts, add, c.cfg_ts, c.cfg_active) {
+    // tie rule as the hub's rec_accepts: the greater "modes|settings|op" wins
+    let in_tail = format!("{}|{}|{}", f[1], f[2], if add { "add" } else { "del" });
+    let cur_tail = format!(
+        "{}|{}|{}",
+        c.cfg_modes,
+        c.cfg_settings,
+        if c.cfg_active { "add" } else { "del" }
+    );
+    if !lww_accepts_tail(ts, add, &in_tail, c.cfg_ts, c.cfg_active, &cur_tail) {
         return false;
     }
     c.cfg_modes = f[1].to_string();
@@ -340,7 +365,7 @@ pub fn format_c_line(c: &Chan) -> Option<String> {
 /// tie the greater string wins (same rule as the opt flags, so every node
 /// settles on the same one).
 pub fn apply_d_line(state: &mut BotState, data: &str) -> bool {
-    if data.len() > D_LINE_MAX {
+    if data.len() > D_LINE_MAX - 2 {
         return false;
     }
     let f = split_pipes(data, 3);
@@ -440,6 +465,19 @@ fn ban_slot(state: &mut BotState) -> Option<usize> {
     oldest
 }
 
+/// What follows "<chan>|<mask>|" in the hub's stored B value, for the tie rule
+/// (the hub's rec_accepts compares that whole string).  C ban_tail.
+fn ban_tail(b: &CfgBan) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        b.expires,
+        b.flags,
+        field_codec::escape(&b.setter),
+        b.reason,
+        if b.active { "add" } else { "del" }
+    )
+}
+
 /// Store `inb` under LWW.  True when the table changed.
 fn ban_store(state: &mut BotState, inb: &CfgBan) -> bool {
     let found = state
@@ -448,7 +486,14 @@ fn ban_store(state: &mut BotState, inb: &CfgBan) -> bool {
         .position(|b| irc_eq(&b.chan, &inb.chan) && irc_eq(&b.mask, &inb.mask));
     if let Some(i) = found {
         let b = &state.cfg_bans[i];
-        if !lww_accepts(inb.ts, inb.active, b.ts, b.active) {
+        if !lww_accepts_tail(
+            inb.ts,
+            inb.active,
+            &ban_tail(inb),
+            b.ts,
+            b.active,
+            &ban_tail(b),
+        ) {
             return false;
         }
         if inb.active && !b.active && !ban_active_room(state, &inb.chan) {
@@ -475,7 +520,7 @@ fn ban_store(state: &mut BotState, inb: &CfgBan) -> bool {
 
 /// Apply the body of a B| line under LWW.  True when the table changed.
 pub fn apply_b_line(state: &mut BotState, data: &str) -> bool {
-    if data.len() > B_LINE_MAX {
+    if data.len() > B_LINE_MAX - 2 {
         return false;
     }
     // op and ts are the last two fields; the reason between is everything
@@ -505,9 +550,14 @@ pub fn apply_b_line(state: &mut BotState, data: &str) -> bool {
     if ts <= 0 {
         return false;
     }
-    if f[0] != "*" && !valid_chan_name(f[0]) {
-        return false;
-    }
+    let bchan = if f[0] == "*" {
+        String::from("*")
+    } else {
+        let Some(n) = chan_field(f[0]) else {
+            return false;
+        };
+        n
+    };
     if f[1].is_empty() || f[1].len() > BAN_MASK_MAX || !plain_text(f[1]) || f[1].contains(' ') {
         return false;
     }
@@ -527,7 +577,7 @@ pub fn apply_b_line(state: &mut BotState, data: &str) -> bool {
         return false;
     }
     let b = CfgBan {
-        chan: field_codec::unescape(f[0]).into_owned(),
+        chan: bchan,
         mask: field_codec::unescape(f[1]).into_owned(),
         flags: f[3].to_string(),
         setter: field_codec::unescape(f[4]).into_owned(),
@@ -700,11 +750,14 @@ pub fn bot_ban(
         }
     }
     b.push_pending = true;
+    // a record that cannot format is refused before it is stored (RCC-1)
+    let Some(line) = format_b_line(&b) else {
+        return false;
+    };
     if !ban_store(state, &b) {
         return false;
     }
-    if let Some(line) = format_b_line(&b)
-        && hub_client::push_lines(state, &line)
+    if hub_client::push_lines(state, &line)
         && let Some(i) = state
             .cfg_bans
             .iter()
@@ -746,10 +799,12 @@ pub fn local_c(state: &mut BotState, ci: usize, modes: &str, settings: &str) -> 
         settings,
         ts
     );
-    if data.len() >= C_LINE_MAX + 2 || !apply_c_line(state, &data) {
+    if data.len() > C_LINE_MAX - 2 || !apply_c_line(state, &data) {
         return false;
     }
-    let line = format_c_line(&state.chans[ci]).unwrap_or_default();
+    let Some(line) = format_c_line(&state.chans[ci]) else {
+        return false;
+    };
     local_commit(state, &line);
     true
 }
@@ -758,10 +813,12 @@ pub fn local_c(state: &mut BotState, ci: usize, modes: &str, settings: &str) -> 
 pub fn local_d(state: &mut BotState, modes: &str, settings: &str) -> bool {
     let ts = lww_next_ts(state.net_ts);
     let data = format!("{modes}|{settings}|{ts}");
-    if data.len() >= D_LINE_MAX + 2 || !apply_d_line(state, &data) {
+    if data.len() > D_LINE_MAX - 2 || !apply_d_line(state, &data) {
         return false;
     }
-    let line = format_d_line(state).unwrap_or_default();
+    let Some(line) = format_d_line(state) else {
+        return false;
+    };
     local_commit(state, &line);
     true
 }
@@ -823,10 +880,12 @@ pub fn local_ban(
             act_pending: 0,
         }
     };
+    let Some(line) = format_b_line(&b) else {
+        return false;
+    };
     if !ban_store(state, &b) {
         return false;
     }
-    let line = format_b_line(&b).unwrap_or_default();
     local_commit(state, &line);
     true
 }
@@ -1042,6 +1101,43 @@ mod tests {
         assert_eq!(n.val[CsetId::IgnoreTime as usize], 5);
         assert!(n.fl[FloodKind::Kick as usize].off);
         assert_eq!(n.fl[FloodKind::BotMsg as usize].n, 2);
+    }
+
+    #[test]
+    fn tie_cb_converges_both_orders() {
+        // C|: equal stamp, same op -> the greater "modes|settings|op" wins
+        let t = now();
+        let mk = || {
+            let mut st = BotState::for_test();
+            assert!(apply_c_line(&mut st, &format!("#c|+nt|a=1|add|{t}")));
+            st
+        };
+        let mut a = mk();
+        assert!(apply_c_line(&mut a, &format!("#c|+nt|b=1|add|{t}")));
+        assert_eq!(a.chans[0].cfg_settings, "b=1");
+        let mut b = mk();
+        b.chans[0].cfg_settings = "b=1".into();
+        assert!(!apply_c_line(&mut b, &format!("#c|+nt|a=1|add|{t}")));
+        assert_eq!(b.chans[0].cfg_settings, "b=1");
+        // B|: equal stamp, same op -> the greater tail wins, either order
+        let ban = |reason: &str| CfgBan {
+            chan: "#c".into(),
+            mask: "*!*@h".into(),
+            setter: "a|b".into(),
+            reason: reason.into(),
+            ts: t,
+            active: true,
+            ..CfgBan::default()
+        };
+        let mut x = BotState::for_test();
+        assert!(ban_store(&mut x, &ban("aaa")));
+        assert!(ban_store(&mut x, &ban("bbb")));
+        assert!(!ban_store(&mut x, &ban("aaa")));
+        assert_eq!(x.cfg_bans[0].reason, "bbb");
+        let mut y = BotState::for_test();
+        assert!(ban_store(&mut y, &ban("bbb")));
+        assert!(!ban_store(&mut y, &ban("aaa")));
+        assert_eq!(y.cfg_bans[0].reason, "bbb");
     }
 
     #[test]

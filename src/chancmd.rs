@@ -61,7 +61,17 @@ fn find_chan(state: &mut BotState, nick: &str, name: Option<&str>) -> Option<usi
 
 // ---- chanmode ---------------------------------------------------------------------
 
-fn key_ok(k: &str) -> bool {
+/// The one channel-key check (review 2026-12-13 CG-2, C chan_key_valid): a
+/// typed key, a key seen on IRC (channel.rs), a c| line from the hub
+/// (hub_client.rs) and a c| line in the config file all pass it, so a stored
+/// key never holds the field or line separators and is saved unescaped.
+/// Also takes "" (no key).
+pub fn key_valid(k: &str) -> bool {
+    k.is_empty() || key_ok(k)
+}
+
+/// Also used by the join command (commands.rs, review 2026-12-13 CM-5).
+pub fn key_ok(k: &str) -> bool {
     !k.is_empty()
         && k.len() < MAX_KEY
         && k.bytes()
@@ -88,6 +98,20 @@ fn parse_modes(modes: &str, args: &[&str]) -> Result<ParsedModes, String> {
     let (mut plus_s, mut plus_p) = (false, false);
     let mut key: Option<String> = None;
     let mut key_clear = false;
+    // CK-3: `-k` takes an argument (the old key, as IRC clients type it) only
+    // when there is exactly one more argument than +k / +l need; it is
+    // ignored (the bot clears whatever key is set).  So `-k+l 5` is limit 5
+    // and `-k+l old 5` is too.
+    let mut need = 0usize;
+    let mut add_pre = true;
+    for m in modes.chars() {
+        if m == '+' || m == '-' {
+            add_pre = m == '+';
+        } else if add_pre && (m == 'k' || m == 'l') {
+            need += 1;
+        }
+    }
+    let minus_k_arg = args.len() == need + 1;
     let mut adding = true;
     for m in modes.chars() {
         if m == '+' || m == '-' {
@@ -134,6 +158,9 @@ fn parse_modes(modes: &str, args: &[&str]) -> Result<ParsedModes, String> {
                 }
             } else {
                 key_clear = true;
+                if minus_k_arg && ai < args.len() {
+                    ai += 1; // the old key: not needed
+                }
             }
         } else if m == 'l' && adding {
             let Some(a) = args.get(ai) else {
@@ -246,11 +273,17 @@ pub fn chanmode(state: &mut BotState, nick: &str, args: Option<&str>) {
     };
     let stored = parsed.stored;
 
-    // An admin's key is c|'s (compared with the key in use, learned or not).
+    // An admin's key is c|'s (compared with c|'s own key, learned or not).
     let mut key_changed = false;
     let old_key = Zeroizing::new(state.chans[ci].ckey.clone());
     let c = &mut state.chans[ci];
-    if let Some(k) = parsed.key.as_deref().filter(|k| c.key != *k) {
+    // vs c|'s own key, not the key in use: an admin's +k X equal to the learned
+    // key must still become the stored one (review CK-2)
+    if let Some(k) = parsed
+        .key
+        .as_deref()
+        .filter(|k| c.ckey != *k || c.l_ts > c.timestamp)
+    {
         c.ckey = k.to_string();
         key_changed = true;
     } else if parsed.key_clear && !(c.key.is_empty() && c.ckey.is_empty()) {
@@ -302,7 +335,8 @@ pub fn chanmode(state: &mut BotState, nick: &str, args: Option<&str>) {
             shown
         );
     }
-    if stored.contains('l') && chancfg::get(state, state.chans.get(ci), CsetId::DynamicLimit) != 0 {
+    // parse_modes appends an argument only for an active +l.
+    if stored.contains(' ') && chancfg::get(state, state.chans.get(ci), CsetId::DynamicLimit) != 0 {
         say(
             state,
             nick,
@@ -557,6 +591,7 @@ pub fn ban_add(state: &mut BotState, nick: &str, who: usize, args: Option<&str>)
     let mut expires = 0i64;
     let mut sticky = false;
     let mut p = t.remaining().trim_start_matches(' ');
+    let rest_len = p.len();
     let wl = p.find(' ').unwrap_or(p.len());
     if wl > 0 && wl < 16 {
         let w = &p[..wl];
@@ -571,6 +606,16 @@ pub fn ban_add(state: &mut BotState, nick: &str, who: usize, args: Option<&str>)
             expires = now() + mins * 60;
             p = &p[wl..];
         }
+    }
+    // A first word that starts with a digit but is no duration ("60m",
+    // "1440000") was meant as one: refuse, never a silent permanent ban (CK-1).
+    if wl > 0 && p.len() == rest_len && p.as_bytes()[0].is_ascii_digit() {
+        say(
+            state,
+            nick,
+            "Error: minutes must be 1..525600 or perm (whole number, no suffix).",
+        );
+        return;
     }
     p = p.trim_start_matches(' ');
     let wl = p.find(' ').unwrap_or(p.len());
@@ -718,52 +763,92 @@ pub fn bans(state: &mut BotState, nick: &str, args: Option<&str>) {
 mod tests {
     use super::*;
 
-    fn pm(modes: &str, args: &[&str]) -> Result<ParsedModes, String> {
-        parse_modes(modes, args)
+    #[test]
+    fn minus_k_takes_the_old_key_only_when_spare() {
+        let p = parse_modes("-k", &["old"]).unwrap();
+        assert!(p.key_clear);
+        let p = parse_modes("-k", &[]).unwrap();
+        assert!(p.key_clear);
+        let p = parse_modes("-k+l", &["5"]).unwrap();
+        assert!(p.key_clear && p.stored.ends_with(" 5"), "{}", p.stored);
+        let p = parse_modes("-k+l", &["old", "5"]).unwrap();
+        assert!(p.key_clear && p.stored.ends_with(" 5"), "{}", p.stored);
+        let p = parse_modes("+l-k", &["7", "old"]).unwrap();
+        assert!(p.key_clear && p.stored.ends_with(" 7"), "{}", p.stored);
+        assert!(parse_modes("-k+l", &["a", "b", "5"]).is_err());
+        assert!(parse_modes("+i", &["x"]).is_err());
+    }
+
+    /// CG-2: the one key check -- "" is no key; the separators never pass.
+    #[test]
+    fn key_valid_one_check() {
+        assert!(key_valid(""));
+        assert!(key_valid("s3cret%41"));
+        for bad in ["a|b", "a b", "a,b", "a\nb", "a\u{7f}"] {
+            assert!(!key_valid(bad), "{bad:?}");
+        }
+        assert!(!key_valid(&"k".repeat(MAX_KEY)));
     }
 
     #[test]
     fn modes_plain() {
-        assert_eq!(pm("+nt", &[]).unwrap().stored, "+nt");
-        assert_eq!(pm("+nt-s", &[]).unwrap().stored, "+nt-s");
-        assert_eq!(pm("-i+m", &[]).unwrap().stored, "-i+m");
+        assert_eq!(parse_modes("+nt", &[]).unwrap().stored, "+nt");
+        assert_eq!(parse_modes("+nt-s", &[]).unwrap().stored, "+nt-s");
+        assert_eq!(parse_modes("-i+m", &[]).unwrap().stored, "-i+m");
     }
 
     #[test]
     fn modes_key_and_limit_left_to_right() {
-        let p = pm("+ntkl", &["sekrit", "20"]).unwrap();
+        let p = parse_modes("+ntkl", &["sekrit", "20"]).unwrap();
         assert_eq!(p.stored, "+ntkl 20");
         assert_eq!(p.key.as_deref(), Some("sekrit"));
         assert!(!p.key_clear);
-        let p = pm("+nt-k", &[]).unwrap();
+        let p = parse_modes("+nt-k", &[]).unwrap();
         assert!(p.key_clear);
         assert_eq!(p.stored, "+nt-k");
     }
 
     #[test]
     fn modes_errors() {
-        assert!(pm("+x", &[]).unwrap_err().contains("not a channel mode"));
-        assert_eq!(pm("+nn", &[]).unwrap_err(), "'n' given twice");
-        assert_eq!(pm("+", &[]).unwrap_err(), "no modes given");
-        assert!(pm("+k", &[]).unwrap_err().starts_with("+k needs a key"));
-        assert!(pm("+k", &["a,b"]).is_err());
-        assert_eq!(pm("+l", &[]).unwrap_err(), "+l needs a limit (1..99999)");
-        assert_eq!(pm("+l", &["0"]).unwrap_err(), "the limit must be 1..99999");
+        assert!(
+            parse_modes("+x", &[])
+                .unwrap_err()
+                .contains("not a channel mode")
+        );
+        assert_eq!(parse_modes("+nn", &[]).unwrap_err(), "'n' given twice");
+        assert_eq!(parse_modes("+", &[]).unwrap_err(), "no modes given");
+        assert!(
+            parse_modes("+k", &[])
+                .unwrap_err()
+                .starts_with("+k needs a key")
+        );
+        assert!(parse_modes("+k", &["a,b"]).is_err());
         assert_eq!(
-            pm("+l", &["100000"]).unwrap_err(),
+            parse_modes("+l", &[]).unwrap_err(),
+            "+l needs a limit (1..99999)"
+        );
+        assert_eq!(
+            parse_modes("+l", &["0"]).unwrap_err(),
             "the limit must be 1..99999"
         );
-        assert_eq!(pm("+l", &["5x"]).unwrap_err(), "the limit must be 1..99999");
-        assert_eq!(pm("+l", &["+5"]).unwrap().stored, "+l 5");
         assert_eq!(
-            pm("+n", &["extra"]).unwrap_err(),
+            parse_modes("+l", &["100000"]).unwrap_err(),
+            "the limit must be 1..99999"
+        );
+        assert_eq!(
+            parse_modes("+l", &["5x"]).unwrap_err(),
+            "the limit must be 1..99999"
+        );
+        assert_eq!(parse_modes("+l", &["+5"]).unwrap().stored, "+l 5");
+        assert_eq!(
+            parse_modes("+n", &["extra"]).unwrap_err(),
             "wrong number of arguments for the modes"
         );
         assert_eq!(
-            pm("+sp", &[]).unwrap_err(),
+            parse_modes("+sp", &[]).unwrap_err(),
             "+s and +p together are refused"
         );
-        assert!(pm("+s-p", &[]).is_ok());
+        assert!(parse_modes("+s-p", &[]).is_ok());
     }
 
     #[test]

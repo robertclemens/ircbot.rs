@@ -95,8 +95,8 @@ pub fn step(n: i32, title: &str) {
     out(&format!("\n {n}  {title}\n"));
 }
 
-/// Text wrapped at CLI_W bytes, indented to the answers' column (the C
-/// wrap counts bytes too).
+/// Text wrapped at CLI_W characters, indented to the answers' column; a
+/// forced cut falls between characters, never inside one (CF2-2).
 fn wrap(indent: &str, text: &str) {
     let ind = indent.len();
     let p = text.as_bytes();
@@ -110,11 +110,16 @@ fn wrap(indent: &str, text: &str) {
         }
         let room = if CLI_W > ind { CLI_W - ind } else { 20 };
         let (mut take, mut last_space) = (0usize, 0usize);
-        while i + take < p.len() && p[i + take] != b'\n' && take < room {
+        let mut chars = 0usize;
+        while i + take < p.len() && p[i + take] != b'\n' && chars < room {
             if p[i + take] == b' ' {
                 last_space = take;
             }
             take += 1;
+            while i + take < p.len() && (p[i + take] & 0xC0) == 0x80 {
+                take += 1;
+            }
+            chars += 1;
         }
         if i + take < p.len() && p[i + take] != b'\n' && last_space != 0 {
             take = last_space;
@@ -174,8 +179,10 @@ pub fn ask(label: &str, cap: usize) -> Zeroizing<String> {
     read_line(cap)
 }
 
-/// No echo; the line then shows a fixed run of dots, never the length.
-pub fn ask_secret(label: &str, cap: usize) -> Zeroizing<String> {
+/// No echo; the line then shows a fixed run of dots, never the length.  The
+/// bool is false when the answer was longer than `cap`-1 bytes (CF2-1: the
+/// caller refuses it, never uses the cut start).
+pub fn ask_secret(label: &str, cap: usize) -> (Zeroizing<String>, bool) {
     use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
     out(&format!("    {} ", pad(label, CLI_LABEL_W)));
     flush();
@@ -186,7 +193,10 @@ pub fn ask_secret(label: &str, cap: usize) -> Zeroizing<String> {
         t.local_flags.remove(LocalFlags::ECHO);
         let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &t);
     }
-    let v = read_line(cap);
+    let v = crate::secret::stdin_line_fit(cap).unwrap_or_else(|| {
+        EOF.store(true, Ordering::Relaxed);
+        (Zeroizing::new(String::new()), true)
+    });
     if let Some(o) = &old {
         let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, o);
     }
@@ -231,5 +241,27 @@ pub fn short(s: &str) -> String {
         s.to_string()
     } else {
         format!("{}{}{}", &s[..8], g(Glyph::More), &s[s.len() - 4..])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The chunk `wrap` would cut first, by the same loop (CF2-2).
+    #[test]
+    fn forced_cut_keeps_characters_whole() {
+        let text = "\u{e9}".repeat(CLI_W + 10);
+        let p = text.as_bytes();
+        let (mut take, mut chars) = (0usize, 0usize);
+        while take < p.len() && chars < CLI_W {
+            take += 1;
+            while take < p.len() && (p[take] & 0xC0) == 0x80 {
+                take += 1;
+            }
+            chars += 1;
+        }
+        assert!(text.is_char_boundary(take));
+        assert_eq!(chars, CLI_W);
     }
 }

@@ -1,6 +1,5 @@
 //! Compile-time settings, limits and the wire contract shared with irchub.
-//! Mirrors bot.h: every `CMD_*` opcode, label and size here must match
-//! irchub/hub.h byte for byte.
+//! Opcodes and protocol labels mirror irchub/hub.h. Bot limits mirror bot.h.
 
 // ---- Identity / files (the "only edit this section" block of bot.h) -------
 pub const BOT_NAME: &str = "ircbot.rs by trojanman";
@@ -56,6 +55,8 @@ pub const UPGRADE_PREV_SUFFIX: &str = ".prev";
 pub const UPGRADE_TIDY_SECS: i64 = 7 * 86400;
 /// How long a CMD_UPGRADE_PREPARE stays commitable.
 pub const UPGRADE_PREPARE_TTL: i64 = 900;
+/// The upgrade ops list's buffer, NUL included (bot.h UPGRADE_OPS_MAX).
+pub const UPGRADE_OPS_MAX: usize = 1024;
 /// Per-transfer budget (seconds) for the manifest read a PREPARE answer
 /// makes: the bot serves nothing else while it blocks.
 pub const UPGRADE_QUICK_TIMEOUT: u64 = 8;
@@ -73,6 +74,15 @@ pub const UPGRADE_OPS_WAIT: i64 = 180;
 /// hub (MESH_MIN_VERSION 2.5.5), and below 2.5.0 cannot read this config or
 /// pass file (PBKDF2 600k since 2.5.0; bot.h UPGRADE_TARGET_MIN).
 pub const UPGRADE_TARGET_MIN: &str = "2.5.5";
+
+/// Fragments of the updater errors that mean a bad RELEASE (not this bot's own
+/// refusal).  The updater builds its messages from these and
+/// `hub_client::commit_err_is_integrity` classifies on them, so a rewording
+/// cannot silently turn an integrity failure into a skip (HC-13).
+pub const UPD_MARK_SHA: &str = "SHA-256 mismatch";
+pub const UPD_MARK_SIG: &str = "signature INVALID";
+pub const UPD_MARK_PRODUCT: &str = "is not a ircbot release";
+pub const UPD_MARK_URL: &str = "untrusted artifact URL";
 /// Config version line (irchub/docs/plans/2026-12-06_config_version_plan.md):
 /// every config starts "cv|<product>|<writer>|<min_reader>" and config::load checks it
 /// before any line is parsed.  CFG_READ_FLOOR is the oldest writer this build
@@ -125,6 +135,9 @@ pub const HUB_RECONNECT_DELAY: i64 = 30;
 pub const HUB_ROUND_BACKOFF_MAX: i64 = 120;
 pub const HUB_ROUND_JITTER: usize = 10;
 pub const HUB_DROP_JITTER: usize = 3;
+/// A link forgives the round backoff only after it stayed up this long (s);
+/// one that authenticates and drops sooner counts as a failed attempt.
+pub const LINK_STABLE_SECS: i64 = 30;
 /// A hub link not authenticated this long after its connect is dropped: an
 /// endpoint that took the TCP connection and never finished the handshake
 /// kept the bot on it for good (`connect` waits while a link is set).
@@ -132,6 +145,18 @@ pub const HUB_AUTH_TIMEOUT: i64 = 10;
 /// A hub address that does not take the TCP connect in this long is given up
 /// for the next; so is a hub that took it and sent no challenge (frozen).
 pub const HUB_DIAL_TIMEOUT: i64 = 5;
+/// 2.5.7 (HC-1): the bot's first frame is uuid(BOT_UUID_TEXT_LEN) ||
+/// nonce(BOT_AUTH_NONCE_LEN); the hub's challenge signature, the bot's answer
+/// and the session KDF all cover the nonce.  A 2.5.6 hub drops that frame: it
+/// is then dialed once with the bare 36-byte uuid (no pin holds a hub to the
+/// new frame; the legacy frame itself goes in 2.5.8, Robert 2026-12-15).
+pub const BOT_UUID_TEXT_LEN: usize = 36;
+pub const BOT_AUTH_NONCE_LEN: usize = 32;
+pub const BOT_AUTH_V2_FRAME_LEN: usize = BOT_UUID_TEXT_LEN + BOT_AUTH_NONCE_LEN;
+/// 2.5.7 (HC-5): a hub link that has not both seen the hub's CMD_LINK_SEQ
+/// "offer" and the hub's "go" for ours this long after authentication is
+/// dropped (a stripped offer/go would leave it unsequenced).
+pub const LINK_SEQ_DEADLINE: i64 = 15;
 pub const IRC_RECONNECT_MIN_INTERVAL: i64 = 10;
 pub const IRC_THROTTLE_BACKOFF: i64 = 60;
 pub const IRC_THROTTLE_BACKOFF_MAX: i64 = 1800;
@@ -139,7 +164,7 @@ pub const IRC_BAN_BACKOFF: i64 = 900;
 pub const IRC_BAN_BACKOFF_MAX: i64 = 86400;
 pub const IRC_BAN_STATED_MAX: i64 = 2_592_000;
 pub const IRC_BAN_GRACE: i64 = 30;
-/// Connect timeout for IRC and hub links (the C select() wait).
+/// Timeout for an IRC TCP dial attempt.
 pub const CONNECT_TIMEOUT_SECS: u64 = 10;
 
 // ---- Limits ------------------------------------------------------------------
@@ -156,6 +181,9 @@ pub const POOL_N_LINE_MAX_CFG: usize = 2 + 16 + 32 + 64 + 8 * (64 + 1) + 4 + 3 +
 pub const POOL_S_LINE_MAX_CFG: usize = 2 + 36 + 16 + 253 + 5 + 3 + 4 + 8 + 64 + 3 + 20 + 16;
 /// pool_rec::POOL_R_LINE_MAX: the hubs' R| server order.
 pub const POOL_R_LINE_MAX_CFG: usize = 2 + 8 + 4 + 4 + 3 + 4 + 64 * (36 + 1) + 20 + 16;
+/// pool_rec::POOL_IU_LINES_MAX: the hub's I| and U| lines (2.5.7 PL-2, HP-1).
+pub const POOL_IU_LINES_MAX_CFG: usize =
+    (2 + 3 * (46 + 1 + 253 + 1) + 20 + 16) + (2 + 1 + 1 + 20 + 16);
 pub const POOL_RECORDS_MAX: usize = MAX_NETWORKS * POOL_N_LINE_MAX_CFG
     + (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_S_LINE_MAX_CFG
     + POOL_R_LINE_MAX_CFG;
@@ -183,9 +211,14 @@ pub const MAX_BUFFER: usize = 16384;
 pub const MAX_NICK: usize = 10; // 9 chars + NUL
 /// Other people's nicks (roster, flood tracking): the server's NICKLEN, which
 /// is 30 and more on today's networks, not this bot's own 9-character limit.
-pub const MAX_MEMBER_NICK: usize = 32;
+pub const MAX_MEMBER_NICK: usize = 40;
 pub const MAX_PASS: usize = 128;
 pub const MAX_KEY: usize = 31; // channel key: up to 30 bytes
+/// A K| line (and its body): an escaped channel name is up to 3x its length (RCH-3).
+pub const CHAN_K_LINE_MAX: usize = 3 * MAX_CHAN + MAX_KEY + 48;
+/// The server's key as seen (KEYLEN is up to ~64 on some ircds): larger than
+/// our own MAX_KEY, so a hostile long one is reverted exactly (CL-1).
+pub const MAX_LIVE_KEY: usize = 96;
 pub const MAX_MASK_LEN: usize = 256;
 pub const MAX_TRUSTED_BOTS: usize = 200;
 pub const UUID_BUF: usize = 37; // 36 chars + NUL
@@ -238,6 +271,7 @@ pub const MAX_CONFIG_PAYLOAD: usize = CFG_MAX_GLOBALS * CFG_GLOBAL_LINE_MAX
     + MAX_TRUSTED_BOTS * CFG_BLINE_MAX
     + CFG_HM_LINE_MAX
     + POOL_RECORDS_MAX
+    + POOL_IU_LINES_MAX_CFG
     + CFG_PAYLOAD_SLACK;
 /// Largest inbound hub frame = envelope(5) + payload + GCM tag, plus margin.
 pub const MAX_HUB_FRAME: usize = MAX_CONFIG_PAYLOAD + 64;
@@ -254,7 +288,7 @@ pub const CONFIG_WRITE_DEBOUNCE_S: i64 = 5;
 // ---- Passwordless transport labels (shared with utils/ and irchub) ---------
 pub const A2A_LABEL: &str = "ircbot-A2A-v1";
 pub const A2K_LABEL: &str = "ircbot-A2K-v1";
-pub const A2_LABEL: &str = "ircbot-A2-v1";
+// The plain-reply ~A2 frame ("ircbot-A2-v1") is refused since 2.5.7 (CM-8).
 pub const A2S_LABEL: &str = "ircbot-A2S-v1";
 pub const A2R_LABEL: &str = "ircbot-A2R-v1";
 pub const B2_LABEL: &str = "ircbot-B2-v1";
@@ -416,6 +450,32 @@ pub const CMD_NET_HELD: u8 = 0xA2;
 /// hub: maxperhost
 /// counts bots by it (irchub server order plan §12).
 pub const CMD_BOT_IRC_SRC: u8 = 0xA4;
+/// CMD_REKEY_ACK "ok|<pub_b64>" / "no|<pub_b64>" (hub -> bot, 2.5.7, review
+/// 2026-12-13 CM-4): the answer to a "pub" CMD_BOT_DELTA: "ok" when the key
+/// the hub now stores for us is that one.  Sent only on a link that came up
+/// with the 68-byte hello (a 2.5.7 bot).
+pub const CMD_REKEY_ACK: u8 = 0xA6;
+/// CMD_BOT_FLOOD "<kind>|<source>|<n>:<s>|<since>|<until>" (bot -> hub, 2.5.7,
+/// review BF-3): a bot-wide ignore added or extended -- kind cmd (source: the
+/// user record's name), msg / ctcp (source: the host), quiet (source "*");
+/// since/until unix seconds, until 0 = lifted.  "reset|*|0:0|0|0": the bot's
+/// table is empty now; sent first at every link-up, then each live ignore.
+/// Only on a link to a 2.5.7 hub (the v2 auth frame); an older hub still gets
+/// the "ignore" CMD_CHAN_EVENT of msg / ctcp / cmd ignores.
+pub const CMD_BOT_FLOOD: u8 = 0xA7;
+/// CMD_FLOOD_CLEAR "<source>" or "*" (hub -> bot, 2.5.7, BF-3): drop the
+/// ignores of that host or user name ("*": every ignore, and quiet mode ends);
+/// the bot answers with CMD_BOT_FLOOD lines, until 0 (or "reset" for "*").
+pub const CMD_FLOOD_CLEAR: u8 = 0xA8;
+/// A CMD_BOT_FLOOD source (host or user name).
+pub const FLOOD_SRC_MAX: usize = 128;
+pub const FLOOD_REPORT_WINDOW_SECS: i64 = 60;
+/// Per window; a link-up replay starts a fresh one, at most once per window (RBF-2).
+pub const FLOOD_REPORT_MAX: i32 = MAX_IGNORES as i32 + 16;
+/// No rekey answer this long (s) -> the link is dropped (CM-4).
+pub const REKEY_ACK_WAIT: i64 = 30;
+/// Pushes of one pending key before it is withdrawn (CM-4).
+pub const REKEY_PUSH_MAX: i32 = 2;
 /// s: "every hub refuses" warning interval
 pub const NETID_REFUSED_LOG: i64 = 3600;
 pub const NETID_HEX_LEN: usize = 32;
@@ -447,18 +507,12 @@ pub const CHAN_TOPIC_MAX: usize = 512;
 // CMD_CHAN_EVENT is the one bot-originated frame: one enforcement action
 // (D42), `#chan|<action>|<target>|<detail>`, rate-limited by the bot
 // (hub_client::chan_event) and logged by the hub.  Mirrors irchub/hub.h.
-#[allow(dead_code)]
 pub const CMD_ADMIN_CHAN_MODE: u8 = 0x76; // console -> hub: channel mode
-#[allow(dead_code)]
 pub const CMD_ADMIN_CHAN_SET: u8 = 0x77; // console -> hub: channel set
-#[allow(dead_code)]
 pub const CMD_ADMIN_BAN: u8 = 0x78; // console -> hub: ban list / add / del
-#[allow(dead_code)]
 pub const CMD_ADMIN_NET_SET: u8 = 0x79; // console -> hub: network set
-#[allow(dead_code)]
 pub const CMD_ADMIN_SET_SSH: u8 = 0x7A; // console -> hub: hub set ssh / conn
 pub const CMD_CHAN_EVENT: u8 = 0x7B; // bot -> hub: #chan|action|target|detail
-#[allow(dead_code)]
 pub const CMD_ADMIN_USER_ACCESS: u8 = 0x7C; // console -> hub only (reserved here)
 // A person's channel request (irchub user_flags plan section 5): when this bot
 // cannot op / invite / unban an admin or oper itself it asks the hub, which
@@ -477,14 +531,12 @@ pub const CMD_USER_CHAN_RESULT: u8 = 0x7E;
 // Mirrors irchub/hub.h (0x81 CMD_ADMIN_LIST_REVOKED is console->hub only).
 pub const CMD_BOT_RETIRE: u8 = 0x7F;
 pub const CMD_BOT_RETIRE_ACK: u8 = 0x80;
-#[allow(dead_code)]
 pub const CMD_ADMIN_LIST_REVOKED: u8 = 0x81;
 /// Review 6: sequenced link framing (irchub's hub.h has the full contract).
 /// After the ACK each side sends "offer"; seeing the other's, it answers
 /// "go", and every frame it seals after its go carries 13 bytes of AAD:
 /// "LNK1" || direction (B bot->hub, H hub->bot) || 64-bit big-endian counter
-/// from 0, not sent.  A 2.5.1 hub ignores the offer and the link stays as it
-/// was.
+/// from 0, not sent.
 pub const CMD_LINK_SEQ: u8 = 0x83;
 pub const HUB_LINK_AAD_LEN: usize = 13;
 pub const USER_CHAN_RID_MAX: usize = 32;
@@ -558,6 +610,9 @@ pub const ENF_SWEEP_SECS: i64 = 5; // per-channel state sweep when nothing happe
 pub const MAX_BAN_TRACK: usize = CFG_MAX_BANS + MAX_GLOBAL_BANS * CFG_MAX_CHANNELS;
 pub const ENF_RESWEEP_MS: i64 = 2000; // a dirty channel is swept at most this often
 pub const ENF_KICKS_PER_SWEEP: usize = 4; // kicks queued per channel per ban sweep
+/// CE-7: ban sweeps glob only marked members / bans; a full pass (every ban x
+/// member) runs at least this often as a backstop.
+pub const ENF_FULL_SECS: i64 = 300;
 pub const MAX_OFFENCES: usize = 64;
 pub const ENF_RECENT: usize = 32;
 pub const ENF_CYCLE_MIN_SECS: i64 = 600; // +cycle: at most one part/rejoin per this

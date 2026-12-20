@@ -60,7 +60,8 @@ IRC (when the network is not in hub-only-mutation mode, opt 'h'):
 
     you -> bot   PRIVMSG  ~A2A <signature> <ts>:<nonce>    auth request, signed with your key
     bot -> you   NOTICE   ~A2K <lockbox>                   the bot's public key, sealed to you
-    you -> bot   PRIVMSG  ~A2 <sealed command>             every command after that
+    you -> bot   PRIVMSG  ~A2S <sealed command>            every command after that
+    bot -> you   PRIVMSG  ~A2R <sealed reply>              its answer, sealed to you
 
 The scripts below do this automatically: the first /botcmd to a bot
 authenticates (the lockbox notice is hidden and the bot key's fingerprint is
@@ -107,9 +108,10 @@ works; the scripts say once per session that it has none.
     you -> bot   PRIVMSG  ~A2S <sealed command>            "and seal your answer"
     bot -> you   PRIVMSG  ~A2R <sealed reply>              one per reply line (long lines: several)
 
-The irssi, HexChat and WeeChat scripts send ~A2S by default.  Only the
-sender of that one command can open the answers, and the script shows each
-one in place of the frame, decrypted, behind a lock:
+Every command is a ~A2S and every answer a ~A2R: since 2.5.7 the bot refuses
+the old plain-reply ~A2 frame (logged, and counted as flood).  Only the
+sender of that one command can open the answers, and every script (mIRC
+too) shows each one in place of the frame, decrypted, behind a lock:
 
     <pwbot1> 🔒 | Pubkey   : H4Z+...
 
@@ -117,15 +119,15 @@ A marked line provably came from the bot (only the bot and you can make it);
 an unmarked "reply" did not go through this protection.  Settings:
 
     irssi     /set bot_auth_sealed_marker <text>     (empty = no marker)
-              /set bot_auth_sealed_replies OFF        (plain ~A2 again)
-    HexChat   /BOTCMD marker <text|off>     /BOTCMD sealed <on|off>
+    HexChat   /BOTCMD marker <text|off>
     WeeChat   /set plugins.var.python.ircbot_weechat_auth.sealed_marker <text|off>
-              /set plugins.var.python.ircbot_weechat_auth.sealed_replies off
+    mIRC      /set %bot_auth_sealed_marker <text>
 
-Turn it off only for a bot older than ~A2S (it ignores ~A2S, so you would
-get no answer at all).  A plain ~A2 is still answered in plaintext, which is
-what mIRC (bot-auth.mrc) sends.  CLI: bot-auth cmd ... --sealed / bot-auth
-reply, below.
+mIRC hands each command's reply key (a file in the temp dir, 0600-style
+private, kept 10 minutes) to bot-auth.exe reply, collects the bot's ~A2R
+lines for 2 seconds and shows them opened.  A bot older than ~A2S ignores
+these frames: upgrade it.  CLI: bot-auth cmd ... --sealed / bot-auth reply,
+below.
 
 
 
@@ -157,7 +159,7 @@ chat window: the script seals each line before it is sent and shows it as
 typed, and the (sealed) answers show decrypted -- the chat reads like any
 other.  If the script cannot seal a line (no key cached, key file error) it
 does not send it.  A command sent by PRIVMSG is still answered by PRIVMSG.
-The chat is only a transport: every line on it must be a sealed ~A2/~A2S
+The chat is only a transport: every line on it must be a sealed ~A2S
 frame from the admin who asked, for the nicks the chat was opened under (a
 later nick change on either side does not matter).  Anything else -- typed
 text without the script, a replay, another user's key -- closes the chat, as
@@ -233,16 +235,14 @@ Three steps, by hand (any client that can send a raw line works, e.g. repartee):
         -> ~A2A ... 1789326450:9f1c2e3a4b5c6d7e        send it:  /msg <botnick> <that line>
     ./bot-auth open KEY.private.b64 <botnick> <yournick> 1789326450:9f1c2e3a4b5c6d7e "~A2K <reply>" [--pin FILE]
         -> <bot pubkey> <fingerprint>
-    echo "op #chan" | ./bot-auth cmd KEY.private.b64 <botnick> <yournick> <bot pubkey>
-        -> ~A2 ...                                     send it:  /quote PRIVMSG <botnick> :<that line>
+    echo "op #chan" | ./bot-auth cmd KEY.private.b64 <botnick> <yournick> <bot pubkey> --sealed RK
+        -> ~A2S ...                                    send it:  /quote PRIVMSG <botnick> :<that line>
+           (and RK, created 0600, holds that command's reply key; --sealed
+            is required, bots refuse the plain-reply ~A2 since 2.5.7)
+    ./bot-auth reply RK <botnick> <yournick> [RK2 ...] < lines-with-~A2R
+        -> the answer in plaintext, one line per reply line; each line is
+           tried with every key file given (up to 8); delete them afterwards
     ./bot-auth fp <pubkey|file>                        print a key's fingerprint
-
-Sealed replies from the command line:
-
-    echo "status" | ./bot-auth cmd KEY.private.b64 <botnick> <yournick> <bot pubkey> --sealed RK
-        -> ~A2S ...      (and RK, created 0600, holds that command's reply key)
-    ./bot-auth reply RK <botnick> <yournick> < lines-with-~A2R
-        -> the answer in plaintext, one line per reply line; delete RK afterwards
 
 Passphrase-protected keys: the key holder
 

@@ -153,7 +153,6 @@ pub struct InviteCheck {
     pub mask: String,
     /// person's uuid, "" for a bot
     pub user: String,
-    pub seen: bool,
     pub sent: i64,
 }
 pub const INVITE_CHECKS: usize = 8;
@@ -202,6 +201,11 @@ pub struct RosterEntry {
     /// cache is filled through a shared borrow (C casts the const away).
     pub authorised: Cell<bool>,
     pub auth_gen: Cell<u32>,
+    /// CE-7: glob this member against the bans at the next ban sweep (joined,
+    /// renamed, new hostmask); `enf_retry` = it matched and is still a kick
+    /// candidate, so the mark is kept for the sweep after.
+    pub enf_check: bool,
+    pub enf_retry: bool,
 }
 
 /// Settings that live in a C| / D| `settings` field as name=value.  The
@@ -344,6 +348,11 @@ pub struct IgnoreEnt {
     pub key: String,
     pub since_ms: i64,
     pub until_ms: i64,
+    /// b'c' cmd, b'm' msg, b't' ctcp (CMD_BOT_FLOOD, BF-3); 0 = unset.
+    pub kind: u8,
+    /// The limit it tripped.
+    pub n: i32,
+    pub s: i32,
 }
 
 /// One host tracked for the bot msg / ctcp floods; empty `host` = free slot.
@@ -363,6 +372,12 @@ pub struct CmdFlood {
     pub w: FloodWindow,
     /// The "slow down" notice went out in this window.
     pub notified: bool,
+    /// Ignored here when the ignore table was full (review BF-1).
+    pub blocked_until_ms: i64,
+    /// BF-3: when that began, and the limit it tripped.
+    pub blocked_since_ms: i64,
+    pub limit_n: i32,
+    pub limit_s: i32,
 }
 
 /// Runtime flood state of the bot itself (botflood.rs): never persisted or
@@ -374,8 +389,17 @@ pub struct BotFlood {
     pub quiet_until_ms: i64,
     /// The episode's one log line went out.
     pub quiet_logged: bool,
+    /// When this quiet episode began (BF-3).
+    pub quiet_since_ms: i64,
     pub host_flood: Vec<HostFlood>,
     pub cmd_flood: Vec<CmdFlood>,
+    /// BF-3: the hub link came up with the v2 frame (a 2.5.7 hub: it reads
+    /// CMD_BOT_FLOOD); CMD_BOT_FLOOD frames sent in the current window.
+    pub hub_link_v2: bool,
+    pub rep_window: i64,
+    pub rep_count: i32,
+    /// RBF-2: when a link-up replay last reset the report budget.
+    pub replay_at: i64,
 }
 
 impl Default for BotFlood {
@@ -384,8 +408,13 @@ impl Default for BotFlood {
             ignores: vec![IgnoreEnt::default(); MAX_IGNORES],
             quiet_until_ms: 0,
             quiet_logged: false,
+            quiet_since_ms: 0,
             host_flood: vec![HostFlood::default(); MAX_HOST_TRACK],
             cmd_flood: vec![CmdFlood::default(); MAX_USER_RECORDS],
+            hub_link_v2: false,
+            rep_window: 0,
+            rep_count: 0,
+            replay_at: 0,
         }
     }
 }
@@ -400,6 +429,10 @@ pub struct LiveBan {
     /// Server's ts, 0 if unknown.
     #[allow(dead_code)]
     pub when: i64,
+    /// CE-7: glob this ban against the members at the next ban sweep (new);
+    /// `enf_retry` = +protectops wants it off and it is still there.
+    pub enf_check: bool,
+    pub enf_retry: bool,
 }
 
 /// One B| record (a network ban).  chan "*" = every managed channel.
@@ -588,6 +621,13 @@ pub struct Chan {
     pub ban_cap_warned: bool,
     /// Monotonic ms of the last sweep.
     pub enf_last_sweep_ms: i64,
+    /// CE-7: the next ban sweep globs every ban x member (backstop, own +o,
+    /// 315, 368, settings / auth change, an authorised member leaving).
+    pub enf_all: bool,
+    /// Last backstop, monotonic ms.
+    pub enf_full_ms: i64,
+    /// auth_gen the last ban sweep saw.
+    pub enf_auth_gen: u32,
     pub enf_last_limit: i64,
     pub enf_last_cycle: i64,
     /// Live state (never persisted): modes from 324 + MODE, the ban list
@@ -741,6 +781,22 @@ pub struct HubEntry {
     /// the 88-char form: kept only so h| is written back in the form every hub
     /// tool prints.  The handshake uses ed_pub alone.
     pub pub64: Option<[u8; HUB_KEY_RAW_LEN]>,
+    /// Volatile, never written: the HubAuthMode of the next dial, and whether
+    /// the fallback to the legacy frame was logged for this hub.
+    pub auth_mode: HubAuthMode,
+    pub fallback_logged: bool,
+}
+
+/// HubEntry::auth_mode (volatile, per hub; C HUB_AUTHMODE_*): the v2 frame;
+/// the legacy frame for one attempt (the hub dropped the v2 frame); the
+/// legacy frame until the process restarts (a legacy link worked) or the hub
+/// is pinned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum HubAuthMode {
+    #[default]
+    V2,
+    LegacyTry,
+    Legacy,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -810,10 +866,55 @@ impl NonceCache {
 }
 
 /// Reply sealing context while a ~A2S command runs (wiped right after).
+/// The key buffer lives as long as the state and is set and wiped in place:
+/// a short-lived `Locked` would munlock a page it may share with another
+/// long-lived secret when it drops (RST-2).
 #[derive(Default)]
 pub struct A2rCtx {
     pub active: bool,
-    pub key: Zeroizing<[u8; 32]>,
+    pub key: A2rKey,
+    pub aad: Vec<u8>,
+    pub nick: String,
+    pub seq: u64,
+}
+
+/// A ~A2S reply key in a locked buffer; reads as the plain key array.
+#[derive(Default)]
+pub struct A2rKey(Locked<32>);
+
+impl A2rKey {
+    pub fn set(&mut self, key: &[u8; 32]) {
+        self.0.set(key);
+    }
+
+    pub fn wipe(&mut self) {
+        self.0.wipe();
+    }
+}
+
+impl std::ops::Deref for A2rKey {
+    type Target = [u8; 32];
+    fn deref(&self) -> &[u8; 32] {
+        self.0.get()
+    }
+}
+
+impl A2rCtx {
+    /// C `secure_wipe(&state->a2r, ...)`: inactive, key wiped in place.
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.key.wipe();
+        self.aad.clear();
+        self.nick.clear();
+        self.seq = 0;
+    }
+}
+
+/// A parked command's reply context: as [`A2rCtx`], its key held in
+/// `BotState::a2r_park_keys[key_slot]`.
+pub struct A2rPark {
+    pub active: bool,
+    pub key_slot: usize,
     pub aad: Vec<u8>,
     pub nick: String,
     pub seq: u64,
@@ -838,7 +939,7 @@ pub struct ActivityQuery {
     pub arg: String,
     pub nick: String,
     pub dcc: Option<(usize, u32)>,
-    pub a2r: A2rCtx,
+    pub a2r: A2rPark,
     pub deadline: i64,
 }
 
@@ -911,6 +1012,18 @@ pub struct BotState {
     pub pool_order: crate::pool_rec::PoolOrder,
     /// pool_order holds one
     pub pool_order_known: bool,
+    /// 2.5.7 HP-1: the hub's U| (volatile, never in the .cnf): why an empty
+    /// order is empty -- unplaced (no server under maxperhost) or placed and
+    /// waiting for a seat.  Unknown from a 2.5.6 hub.
+    pub pool_unplaced: bool,
+    pub pool_unplaced_known: bool,
+    /// 2.5.7 PL-2: the hub's I| (volatile, never in the .cnf): the addresses
+    /// the hub knows for this bot outside IRC, which a link proof's "seen"
+    /// host must be one of.  Kept from the last hub link that sent one.
+    pub hub_addr: crate::pool_rec::PoolAddr,
+    pub hub_addr_known: bool,
+    /// "no hub address yet" logged once
+    pub hub_addr_legacy_noted: bool,
     /// jittered dial time, 0 = not drawn yet
     pub pool_dial_at: i64,
     /// the current/last attempt reached 001
@@ -924,6 +1037,8 @@ pub struct BotState {
     pub actual_server_name: String,
     /// The link proof (net_check 3 = proving): our nonce and deadline.
     pub netproof_nonce: String,
+    /// This proof's 303 has been acted on (RPL-1). C `netproof_ison_done`.
+    pub netproof_ison_done: bool,
     pub netproof_deadline: i64,
     /// Probes this bot answers for others: (nonce, prober nick, until, seen =
     /// the prober's ident@host in our 311, told back; 2.5.5 F1).
@@ -965,7 +1080,6 @@ pub struct BotState {
     pub overlong_nick: String,
     pub overlong_since: i64,
     pub pong_pending: bool,
-    pub nick_change_pending: bool,
     pub irc: Option<IrcConn>,
     /// Review 9: the IRC server's certificate checked against the CA roots
     /// and its name (never enforced: an unverified server is still joined,
@@ -993,6 +1107,9 @@ pub struct BotState {
     pub a2r: A2rCtx,
     /// admins / opers / match waiting on a CMD_ACTIVITY_REPLY (commands).
     pub activity_queries: Vec<ActivityQuery>,
+    /// Their reply keys, one fixed slot per parked query (C keeps them in
+    /// the mlock'd `activity_queries[]`).
+    pub a2r_park_keys: [A2rKey; MAX_ACTIVITY_QUERIES],
     pub recent_nonces: NonceCache,
     pub admin_nonces: NonceCache,
 
@@ -1025,9 +1142,29 @@ pub struct BotState {
 
     pub bot_uuid: String,
     /// Base64 of the identity private key: config serialization only.
-    pub hub_key: Zeroizing<String>,
+    /// mlock'd text, as C's `char hub_key[MAX_HUB_KEY_SIZE]` (RST-2): the
+    /// k| text is kept as read, so the rewrite is byte-identical.
+    pub hub_key: Locked<MAX_HUB_KEY_SIZE>,
     /// The decoded identity key (ed_seed || x_priv), mlock'd.
     pub hub_key_raw: Locked<HUB_KEY_RAW_LEN>,
+    /// 2.5.7 (review 2026-12-13 CM-4): a rekey on a 2.5.7 hub link is pending
+    /// until the hub's CMD_REKEY_ACK names its public half: kn|<b64> in the
+    /// config (encrypted like k|), used only for the one login try after a hub
+    /// refused the current key (`rekey_use_pending`).
+    pub hub_key_pending: Locked<MAX_HUB_KEY_SIZE>,
+    pub hub_key_pending_raw: Locked<HUB_KEY_RAW_LEN>,
+    /// Its public half, base64 (the ack names it).
+    pub rekey_pub: String,
+    /// Volatile: a push awaiting the ack (0 = none).
+    pub rekey_sent_at: i64,
+    /// Volatile: pushes of this pending key.
+    pub rekey_pushes: i32,
+    /// Volatile: the next login signs with the pending key.
+    pub rekey_use_pending: bool,
+    /// Volatile: a hub refused the pending key once already.
+    pub rekey_pending_tried: bool,
+    /// Volatile: the admin told the outcome.
+    pub rekey_nick: String,
     pub self_pub: [u8; HUB_KEY_RAW_LEN],
     pub self_pub_set: bool,
     /// Pinned key of the hub being connected to (copied from hubs[] at
@@ -1052,6 +1189,19 @@ pub struct BotState {
     pub hub_link_rx_seq: bool,
     pub hub_link_tx_ctr: u64,
     pub hub_link_rx_ctr: u64,
+    /// 2.5.7 (HC-1): this dial's handshake (C hub_client.c file statics).
+    /// The bot's fresh nonce, sent after the uuid and covered by both
+    /// signatures and the session KDF; wiped once the key is derived and the
+    /// answer signed, and on every teardown.  hub_auth_v2: this dial sent the
+    /// v2 (68-byte) frame.  hub_auth_answered: the hub sent a frame on it;
+    /// hub_auth_closed: the hub closed it first (a 2.5.6 hub drops the v2
+    /// frame that way, or a hub refused the answer we signed on an earlier
+    /// read; an answer signed in the read that brought the close is a plain
+    /// disconnect).
+    pub hub_auth_nonce: Locked<BOT_AUTH_NONCE_LEN>,
+    pub hub_auth_v2: bool,
+    pub hub_auth_answered: bool,
+    pub hub_auth_closed: bool,
     pub last_hub_connect_attempt: i64,
     /// s after last_hub_connect_attempt before the next dial.
     pub hub_retry_delay: i64,
@@ -1108,6 +1258,11 @@ pub struct BotState {
     pub upgrade_target: String,
     pub upgrade_variant: String,
     pub upgrade_prepared: i64,
+    /// 2.5.7 (review UT-4): the COMMIT of this id came with no staged build,
+    /// so the stage thread is getting one ready; stage_tick commits once it
+    /// is staged, or answers the hub when it fails.  The event loop never
+    /// downloads or tests a build itself.
+    pub upgrade_commit_wait: String,
     /// The run whose build this process IS, from UPGRADE_MARKER_FILE when the
     /// upgraded binary first reports in.  An ABORT rolls back to `<exe>.prev`
     /// only for this run — `.prev` otherwise holds the build from before some
@@ -1140,10 +1295,9 @@ pub struct BotState {
     /// Ban idle clocks, grown on demand up to MAX_BAN_TRACK (an emptied slot
     /// has an empty `chan`).
     pub ban_track: Vec<BanTrack>,
-    /// chanenf.rs: bumped when cfg_gen or the auth records change; retires
+    /// chanenf.rs: bumped when the auth records change; retires
     /// every roster entry's cached verdict.  Cells like RosterEntry's cache.
     pub auth_gen: Cell<u32>,
-    pub auth_seen_cfg_gen: Cell<u32>,
     /// Fingerprint of trusted bots / users / masks, and when it was taken.
     pub auth_fp: Cell<u64>,
     pub auth_fp_ms: Cell<i64>,
@@ -1204,6 +1358,11 @@ impl BotState {
             chan_state_sent_at: 0,
             pool_order: Default::default(),
             pool_order_known: false,
+            pool_unplaced: false,
+            pool_unplaced_known: false,
+            hub_addr: Default::default(),
+            hub_addr_known: false,
+            hub_addr_legacy_noted: false,
             pool_dial_at: 0,
             irc_attempt_ok: false,
             net_check_deadline: 0,
@@ -1211,6 +1370,7 @@ impl BotState {
             jump_once: String::new(),
             jump_slot1: 0,
             netproof_nonce: String::new(),
+            netproof_ison_done: false,
             netproof_deadline: 0,
             netprobe_pend: Vec::new(),
             own_mask_held: false,
@@ -1241,7 +1401,6 @@ impl BotState {
             overlong_nick: String::new(),
             overlong_since: 0,
             pong_pending: false,
-            nick_change_pending: false,
             irc: None,
             irc_dial: None,
             irc_tls_verified: false,
@@ -1259,6 +1418,7 @@ impl BotState {
             dcc_reply: None,
             a2r: A2rCtx::default(),
             activity_queries: Vec::new(),
+            a2r_park_keys: std::array::from_fn(|_| A2rKey::default()),
             recent_nonces: NonceCache::new(NONCE_CACHE_SIZE),
             admin_nonces: NonceCache::new(MAX_SEEN_HASHES),
             user_records: Vec::new(),
@@ -1279,8 +1439,16 @@ impl BotState {
             net_refused_logged: 0,
             net_held: false,
             bot_uuid: String::new(),
-            hub_key: Zeroizing::new(String::new()),
+            hub_key: Locked::new(),
             hub_key_raw: Locked::new(),
+            hub_key_pending: Locked::new(),
+            hub_key_pending_raw: Locked::new(),
+            rekey_pub: String::new(),
+            rekey_sent_at: 0,
+            rekey_pushes: 0,
+            rekey_use_pending: false,
+            rekey_pending_tried: false,
+            rekey_nick: String::new(),
             self_pub: [0; HUB_KEY_RAW_LEN],
             self_pub_set: false,
             hub_remote_ed_pub: [0; 32],
@@ -1298,6 +1466,10 @@ impl BotState {
             hub_link_tx_seq: false,
             hub_link_rx_seq: false,
             hub_link_tx_ctr: 0,
+            hub_auth_nonce: Locked::new(),
+            hub_auth_v2: false,
+            hub_auth_answered: false,
+            hub_auth_closed: false,
             hub_link_rx_ctr: 0,
             last_hub_connect_attempt: 0,
             hub_retry_delay: 0,
@@ -1328,6 +1500,7 @@ impl BotState {
             upgrade_target: String::new(),
             upgrade_variant: String::new(),
             upgrade_prepared: 0,
+            upgrade_commit_wait: String::new(),
             upgrade_installed_id: String::new(),
             upgrade_report: None,
             sendq: SendQ::default(),
@@ -1344,7 +1517,6 @@ impl BotState {
             auto_bans: vec![AutoBan::default(); AUTO_BAN_TRACK],
             ban_track: Vec::new(),
             auth_gen: Cell::new(0),
-            auth_seen_cfg_gen: Cell::new(0),
             auth_fp: Cell::new(0),
             auth_fp_ms: Cell::new(0),
             offences: vec![Offence::default(); MAX_OFFENCES],
@@ -1392,6 +1564,19 @@ impl BotState {
     }
 }
 
+/// Store the base64 of a raw identity key in a key text buffer, encoded on
+/// the stack into a wiped-on-drop array (no heap copy of the key, RST-2).
+pub fn key_b64_set(dst: &mut Locked<MAX_HUB_KEY_SIZE>, raw: &[u8; HUB_KEY_RAW_LEN]) {
+    use base64::Engine;
+    let mut buf = Zeroizing::new([0u8; COMBINED_KEY_B64]);
+    dst.wipe();
+    if let Ok(n) = base64::engine::general_purpose::STANDARD.encode_slice(raw, &mut buf[..])
+        && let Ok(text) = std::str::from_utf8(&buf[..n])
+    {
+        dst.set_str(text);
+    }
+}
+
 /// Timestamp for changing an existing replicated record: now, but always
 /// past its previous stamp (hubs and bots accept only a strictly newer one).
 pub fn lww_next_ts(prev: i64) -> i64 {
@@ -1405,8 +1590,45 @@ pub fn lww_accepts(in_ts: i64, in_active: bool, cur_ts: i64, cur_active: bool) -
     in_ts > cur_ts || (in_ts == cur_ts && cur_active && !in_active)
 }
 
-/// LWW acceptance for the hub-pushed opt flags: newer wins; on a tie the
-/// byte-wise greater flag string wins.  Mirrors irchub hub_opt_accepts.
+/// `lww_accepts` for a c| channel record, with the hub's tie rule: on an exact
+/// tie with the same activity the byte-wise greater `<key>|<add|del>` wins, so
+/// two hubs/admins that wrote different keys in the same second leave every
+/// node on one.  C `lww_accepts_ckey` (bot.h).
+pub fn lww_accepts_ckey(
+    in_ts: i64,
+    in_active: bool,
+    in_key: &str,
+    cur_ts: i64,
+    cur_active: bool,
+    cur_key: &str,
+) -> bool {
+    if lww_accepts(in_ts, in_active, cur_ts, cur_active) {
+        return true;
+    }
+    if in_ts != cur_ts || in_active != cur_active {
+        return false;
+    }
+    let tag = |k: &str, a: bool| format!("{k}|{}", if a { "add" } else { "del" });
+    tag(in_key, in_active).as_bytes() > tag(cur_key, cur_active).as_bytes()
+}
+
+/// `lww_accepts` for a C| / B| record (TIE-CB), with the hub's tie rule
+/// (irchub rec_accepts): on an exact tie with the same activity the byte-wise
+/// greater value string wins.  The tails are what follows the identity part
+/// (channel; for B channel and mask) of the stored value, in the wire's
+/// escaped form.  C `lww_accepts_tail` (bot.h).
+pub fn lww_accepts_tail(
+    in_ts: i64,
+    in_active: bool,
+    in_tail: &str,
+    cur_ts: i64,
+    cur_active: bool,
+    cur_tail: &str,
+) -> bool {
+    lww_accepts(in_ts, in_active, cur_ts, cur_active)
+        || (in_ts == cur_ts && in_active == cur_active && in_tail.as_bytes() > cur_tail.as_bytes())
+}
+
 /// 32 lower-case hex: a network id (2.5.5).
 pub fn netid_valid(hex: &str) -> bool {
     hex.len() == NETID_HEX_LEN
@@ -1415,6 +1637,8 @@ pub fn netid_valid(hex: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// LWW acceptance for the hub-pushed opt flags: newer wins; on a tie the
+/// byte-wise greater flag string wins.  Mirrors irchub hub_opt_accepts.
 pub fn opt_accepts(in_ts: i64, in_flags: &str, cur_ts: i64, cur_flags: &str) -> bool {
     in_ts > cur_ts || (in_ts == cur_ts && in_flags.as_bytes() > cur_flags.as_bytes())
 }
@@ -1470,6 +1694,19 @@ mod tests {
         assert!(lww_accepts(2, true, 1, false));
         assert!(lww_accepts(1, false, 1, true));
         assert!(!lww_accepts(1, true, 1, false));
+        // ST-2: same stamp, same activity: the greater "<key>|<op>" wins
+        assert!(lww_accepts_ckey(5, true, "b", 5, true, "a"));
+        assert!(!lww_accepts_ckey(5, true, "a", 5, true, "b"));
+        assert!(!lww_accepts_ckey(5, true, "a", 5, true, "a"));
+        assert!(lww_accepts_ckey(5, false, "a", 5, true, "z")); // a del still beats an add
+        assert!(!lww_accepts_ckey(5, true, "z", 5, false, "a")); // an add never beats a del
+        // C|/B| tails (TIE-CB): equal stamp + activity -> greater tail wins
+        assert!(lww_accepts_tail(5, true, "m|s|add", 5, true, "m|r|add"));
+        assert!(!lww_accepts_tail(5, true, "m|r|add", 5, true, "m|s|add"));
+        assert!(!lww_accepts_tail(5, true, "m|s|add", 5, true, "m|s|add"));
+        assert!(!lww_accepts_tail(5, true, "z", 5, false, "a")); // an add never beats a del
+        assert!(lww_accepts_tail(5, false, "a", 5, true, "z"));
+        assert!(lww_accepts_tail(6, true, "a", 5, true, "z"));
         assert!(opt_accepts(5, "h", 5, ""));
         assert!(!opt_accepts(5, "", 5, "h"));
     }

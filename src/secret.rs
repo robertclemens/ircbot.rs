@@ -89,11 +89,36 @@ impl<const N: usize> Drop for Locked<N> {
 /// Every prompt reads through here, so no buffered read ever runs ahead of
 /// it on the same stream.
 pub fn stdin_line(cap: usize) -> Option<zeroize::Zeroizing<String>> {
+    stdin_line_fit(cap).map(|(line, _)| line)
+}
+
+/// [`stdin_line`] plus whether the line fit `cap`-1 bytes (CF2-1: a password
+/// prompt refuses an over-long answer instead of using its cut start; C
+/// `read_line` / `flush_stdin_if_needed` return the same).
+pub fn stdin_line_fit(cap: usize) -> Option<(zeroize::Zeroizing<String>, bool)> {
     use std::os::fd::AsFd;
     let stdin = std::io::stdin();
     let keep = cap.saturating_sub(1);
+    // Declared before the buffer so it drops after it: on an early return
+    // the bytes are wiped, then unlocked.
+    let _guard: Option<region::LockGuard>;
+    // Exact capacity: the push below stops at `keep`, so it never regrows.
     let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(keep));
+    // mlock'd while the line is typed and read, as Locked does (RSE-3; C
+    // mlocks its whole state).  Best-effort; the lock ends when the line is
+    // handed back.
+    #[cfg(not(miri))]
+    {
+        _guard = (keep > 0)
+            .then(|| region::lock(buf.as_ptr(), keep).ok())
+            .flatten();
+    }
+    #[cfg(miri)]
+    {
+        _guard = None;
+    }
     let mut any = false;
+    let mut fit = true;
     let mut b = [0u8; 1];
     loop {
         match nix::unistd::read(stdin.as_fd(), &mut b) {
@@ -105,6 +130,8 @@ pub fn stdin_line(cap: usize) -> Option<zeroize::Zeroizing<String>> {
                 }
                 if buf.len() < keep {
                     buf.push(b[0]);
+                } else if b[0] != b'\r' {
+                    fit = false;
                 }
             }
             Err(nix::errno::Errno::EINTR) => {}
@@ -130,7 +157,7 @@ pub fn stdin_line(cap: usize) -> Option<zeroize::Zeroizing<String>> {
     // Moves the buffer (no copy); it is valid UTF-8 by now.
     String::from_utf8(std::mem::take(&mut *buf))
         .ok()
-        .map(zeroize::Zeroizing::new)
+        .map(|l| (zeroize::Zeroizing::new(l), fit))
 }
 
 #[cfg(test)]

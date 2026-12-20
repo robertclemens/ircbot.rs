@@ -49,6 +49,12 @@ pub struct DccSession {
     pub nick: String,
     pub botnick: String,
     pub user_host: String,
+    /// CM-2: the owner's IRC nick now.  `nick` stays the offer-time ~A2
+    /// context; cur_nick follows the owner's NICK (same user@host) and goes
+    /// unknown on a QUIT or a NICK we cannot follow: op/invite from the chat
+    /// are refused then.
+    pub cur_nick: String,
+    pub cur_known: bool,
     pub uuid: String,
     pub name: String,
     pub peer: String,
@@ -75,15 +81,31 @@ fn free(state: &mut BotState, i: usize) {
     state.dcc[i].wipe();
 }
 
+/// First size of a chat's reply buffer (C `DCC_OUTBUF_START`).
+const DCC_OUTBUF_START: usize = 4096;
+
 /// Queue one line (text + "\n") and try to send it.  Past DCC_OUTBUF_MAX
 /// the chat is marked failed (a client that stopped reading).
 fn queue(s: &mut DccSession, text: &[u8]) {
     if s.phase != DccPhase::Open || s.failed {
         return;
     }
-    if s.outbuf.len() + text.len() + 1 > DCC_OUTBUF_MAX {
+    let need = s.outbuf.len() + text.len() + 1;
+    if need > DCC_OUTBUF_MAX {
         s.failed = true;
         return;
+    }
+    if need > s.outbuf.capacity() {
+        // Grow by copy so the old buffer is wiped (a Vec regrow frees it
+        // unwiped), doubling as C dcc_queue (RDC-2).
+        let mut cap = s.outbuf.capacity().max(DCC_OUTBUF_START);
+        while cap < need {
+            cap *= 2;
+        }
+        let mut nb = Vec::with_capacity(cap.min(DCC_OUTBUF_MAX));
+        nb.extend_from_slice(&s.outbuf);
+        s.outbuf.zeroize();
+        s.outbuf = nb;
     }
     s.outbuf.extend_from_slice(text);
     s.outbuf.push(b'\n');
@@ -116,13 +138,16 @@ fn close(state: &mut BotState, i: usize, reason: Option<&str>) {
     free(state, i);
 }
 
-/// The one reply channel a chat that never opened has: PRIVMSG on IRC.
+/// The one reply channel a chat that never opened has: PRIVMSG on IRC, to
+/// the owner's current nick (CM-2) only.  When that is not known (changed to
+/// another user@host, or quit) the reason -- which can carry the owner's
+/// address -- is logged only, never sent to whoever holds the old nick
+/// (review 2026-12-17 RDC-1).  C `dcc_give_up`.
 fn give_up(state: &mut BotState, i: usize, why: &str) {
-    let (name, uh, nick) = (
-        state.dcc[i].name.clone(),
-        state.dcc[i].user_host.clone(),
-        state.dcc[i].nick.clone(),
-    );
+    let (name, uh) = (state.dcc[i].name.clone(), state.dcc[i].user_host.clone());
+    let to = state.dcc[i]
+        .cur_known
+        .then(|| state.dcc[i].cur_nick.clone());
     logm!(
         state,
         L_INFO,
@@ -131,7 +156,9 @@ fn give_up(state: &mut BotState, i: usize, why: &str) {
         uh,
         why
     );
-    ircf!(state, "PRIVMSG {} :DCC chat not opened: {}\r\n", nick, why);
+    if let Some(nick) = to {
+        ircf!(state, "PRIVMSG {} :DCC chat not opened: {}\r\n", nick, why);
+    }
     free(state, i);
 }
 
@@ -141,6 +168,41 @@ pub fn close_all(state: &mut BotState, reason: &str) {
             DccPhase::Open => close(state, i, Some(reason)),
             DccPhase::Free => {}
             _ => free(state, i),
+        }
+    }
+}
+
+/// The part of a mask after "nick!" (the whole string when it has no '!').
+fn mask_userhost(m: &str) -> &str {
+    m.split_once('!').map_or(m, |(_, h)| h)
+}
+
+/// CM-2: a NICK on IRC.  A chat owner's own change (same user@host) is
+/// followed; a NICK from the owner's nick with another user@host, or to a
+/// nick that does not fit, leaves the session's nick unknown.  C
+/// `dcc_note_nick`.
+pub fn note_nick(state: &mut BotState, old_nick: &str, new_nick: &str, user_host: &str) {
+    for s in state.dcc.iter_mut() {
+        if s.phase == DccPhase::Free || !s.cur_known || !irc_eq(&s.cur_nick, old_nick) {
+            continue;
+        }
+        if !user_host.is_empty()
+            && irc_eq(mask_userhost(&s.user_host), mask_userhost(user_host))
+            && new_nick.len() < A2_NICK_MAX
+        {
+            s.cur_nick = new_nick.to_string();
+        } else {
+            s.cur_known = false;
+        }
+    }
+}
+
+/// CM-2: the owner's nick quit IRC; whoever takes it next is not the owner.
+/// C `dcc_note_quit`.
+pub fn note_quit(state: &mut BotState, nick: &str) {
+    for s in state.dcc.iter_mut() {
+        if s.phase != DccPhase::Free && s.cur_known && irc_eq(&s.cur_nick, nick) {
+            s.cur_known = false;
         }
     }
 }
@@ -221,6 +283,8 @@ pub fn offer(state: &mut BotState, nick: &str, user_host: &str, who: usize) {
     s.nick = nick.to_string();
     s.botnick = botnick.clone();
     s.user_host = user_host.to_string();
+    s.cur_nick = nick.to_string();
+    s.cur_known = true;
     s.uuid = who_uuid;
     s.name = who_name.clone();
 
@@ -262,8 +326,23 @@ fn parse_addr(a: &str, port: u16) -> Option<SocketAddr> {
         IpAddr::V4(Ipv4Addr::from(u32::try_from(v).ok()?))
     } else if a.contains(':') {
         let v6: Ipv6Addr = a.parse().ok()?;
-        match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
+        // Forms that carry an IPv4 address (mapped, NAT64 64:ff9b::/96, 6to4
+        // 2002::/16, IPv4-compatible ::/96 but not :: or ::1) become that
+        // IPv4, so the v4 deny rules cannot be bypassed through them (DC-1).
+        let o = v6.octets();
+        let emb = if v6.to_ipv4_mapped().is_some()
+            || o[..12] == [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
+        {
+            Some([o[12], o[13], o[14], o[15]])
+        } else if o[0] == 0x20 && o[1] == 0x02 {
+            Some([o[2], o[3], o[4], o[5]])
+        } else if o[..12] == [0u8; 12] && !(o[12] == 0 && o[13] == 0 && o[14] == 0 && o[15] <= 1) {
+            Some([o[12], o[13], o[14], o[15]])
+        } else {
+            None
+        };
+        match emb {
+            Some(b) => IpAddr::V4(Ipv4Addr::from(b)),
             None => IpAddr::V6(v6),
         }
     } else {
@@ -284,6 +363,7 @@ fn addr_allowed(sa: &SocketAddr) -> bool {
             let seg = v6.segments();
             !(v6.is_unspecified()
                 || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
                 || v6.is_multicast()
                 || v6.to_ipv4_mapped().is_some())
         }
@@ -482,6 +562,20 @@ fn on_connect(state: &mut BotState, i: usize) {
     queue(&mut state.dcc[i], line.as_bytes());
 }
 
+/// A received line as text (`String::from_utf8_lossy`), built in one
+/// pre-sized Zeroizing buffer: an invalid sequence (1-3 bytes) becomes one
+/// U+FFFD (3 bytes), so 3 bytes per input byte never regrow it.
+fn line_text(b: &[u8]) -> zeroize::Zeroizing<String> {
+    let mut t = zeroize::Zeroizing::new(String::with_capacity(b.len() * 3));
+    for chunk in b.utf8_chunks() {
+        t.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            t.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    t
+}
+
 /// Read what arrived and run each complete line.
 fn read(state: &mut BotState, i: usize, token: mio::Token) {
     let mut buf = [0u8; 2048];
@@ -510,15 +604,19 @@ fn read(state: &mut BotState, i: usize, token: mio::Token) {
         for &c in &buf[..n] {
             let s = &mut state.dcc[i];
             if c == b'\n' {
-                let mut line = std::mem::take(&mut s.inbuf);
-                if line.last() == Some(&b'\r') {
-                    line.pop();
+                // RDC-2: the line is copied out once into a pre-sized
+                // Zeroizing buffer and inbuf is wiped in place (it keeps its
+                // one allocation), so no plain copy is freed unwiped.
+                let mut end = s.inbuf.len();
+                if end > 0 && s.inbuf[end - 1] == b'\r' {
+                    end -= 1;
                 }
-                if line.is_empty() {
+                if end == 0 {
+                    s.inbuf.zeroize();
                     continue; // blank line: nothing to run
                 }
-                let text = zeroize::Zeroizing::new(String::from_utf8_lossy(&line).into_owned());
-                line.zeroize();
+                let text = line_text(&s.inbuf[..end]);
+                s.inbuf.zeroize();
                 let uh = s.user_host.clone();
                 logm!(state, L_RAW, "[DCC_RECV] ({}) {}\n", uh, text.as_str());
                 let ok = commands::handle_dcc_line(state, i, &text);
@@ -532,7 +630,12 @@ fn read(state: &mut BotState, i: usize, token: mio::Token) {
                     }
                     return;
                 }
-                if state.dcc[i].token != Some(token) || state.dcc[i].phase != DccPhase::Open {
+                // closed, or failed (outbuf over its cap): no later line of
+                // this batch runs, handle_event closes the chat (RDC-4)
+                if state.dcc[i].token != Some(token)
+                    || state.dcc[i].phase != DccPhase::Open
+                    || state.dcc[i].failed
+                {
                     return;
                 }
                 continue;
@@ -551,6 +654,11 @@ fn read(state: &mut BotState, i: usize, token: mio::Token) {
                     }),
                 );
                 return;
+            }
+            if s.inbuf.capacity() == 0 {
+                // one allocation for the longest line (A2_LINE_MAX + 1
+                // bytes): pushes never regrow it (RDC-2)
+                s.inbuf.reserve_exact(A2_LINE_MAX + 2);
             }
             s.inbuf.push(c);
         }
