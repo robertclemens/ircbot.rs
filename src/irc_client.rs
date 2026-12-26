@@ -17,7 +17,7 @@
 //! overflow.  Holds are runtime-only.
 
 use std::io::{self, Read, Write};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -28,8 +28,14 @@ use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureSch
 use crate::consts::*;
 use crate::cstr::{irc_eq, now, trunc, trunc_string};
 use crate::net::{self, ReadOutcome};
-use crate::state::{BotState, S_AUTHED, S_CONNECTED, ServerBlock, ServerBlockKind, is_rfc_nick};
-use crate::{chanlive, channel, crypto, dcc, hub_client, irc_parser, logm, pool, sendq};
+use crate::pool_rec::{self, PoolTlsMode};
+use crate::state::{
+    BotState, S_AUTHED, S_CONNECTED, ServerBlock, ServerBlockKind, SlotTls, is_rfc_nick,
+};
+use crate::{
+    bot_resolve, ca_certs, certder, chanlive, channel, crypto, dcc, hub_client, irc_parser, logm,
+    pool, sendq,
+};
 
 /// Unsent bytes past which a server that stopped reading is dropped.
 const IRC_WBUF_MAX: usize = 1024 * 1024;
@@ -46,6 +52,11 @@ pub struct IrcConn {
     /// CRLF, so the tail of that line is never parsed as a fresh one (IC-3).
     discarding: bool,
     wbuf: Vec<u8>,
+    /// 2.5.7: a plain link nothing has been read from yet: its first bytes
+    /// may be a TLS alert ("this port expects TLS")
+    plain_first: bool,
+    /// `pool::tls_sig` of the setting the plain link was dialed under
+    plain_sig: u8,
     /// test-hooks only: keep what is queued instead of writing it, so a fuzz
     /// replay takes it all, in order (IrcConn::test_new sets it).
     #[cfg(feature = "test-hooks")]
@@ -67,6 +78,8 @@ impl IrcConn {
             rbuf: Vec::new(),
             discarding: false,
             wbuf: Vec::new(),
+            plain_first: false,
+            plain_sig: 0,
             capture: true,
         }
     }
@@ -170,21 +183,102 @@ impl IrcConn {
 
 // ---- TLS -------------------------------------------------------------------
 
-/// Review 9: the server's certificate is checked (Mozilla's roots, the name
+/// Review 9: the server's certificate is checked (the host's CA list, the name
 /// it was dialled by) but never enforced: IRC networks run self-signed
 /// certificates, and a bot must not lose its server over one.  The outcome
 /// is recorded in LAST_VERIFY for tls_check_result, which logs it and keeps it for
 /// `status`.  The bot is single-threaded and runs one IRC handshake at a
 /// time, so one slot is enough.  The handshake signatures are still checked
 /// against the presented certificate.
+/// The verifier's marker for "there is no CA list": the verdict words it.
+const NO_CAS: &str = "\0no CA certificates";
+
 #[derive(Debug)]
 struct SoftVerify {
     provider: Arc<CryptoProvider>,
     inner: Option<Arc<rustls::client::WebPkiServerVerifier>>,
 }
 
-/// The last handshake's certificate check: Ok, or why it failed.
-static LAST_VERIFY: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex::new(None);
+/// What the verifier saw of a certificate: Ok, or why it failed in OpenSSL's
+/// words, and the names the certificate carries (clean).
+struct VerifyRec {
+    result: Result<(), String>,
+    names: String,
+}
+
+/// The last handshake's certificate check.
+static LAST_VERIFY: std::sync::Mutex<Option<VerifyRec>> = std::sync::Mutex::new(None);
+
+/// rustls' certificate errors in the words OpenSSL's X509_verify_cert_error_string
+/// uses, so the log, the reports and the hub's detail read the same from a C
+/// bot and a Rust bot.  Anything not mapped keeps rustls' own text.
+fn openssl_words(
+    e: &rustls::Error,
+    name: &ServerName<'_>,
+    end: &[u8],
+    inter: &[CertificateDer<'_>],
+) -> String {
+    use rustls::CertificateError as C;
+    let rustls::Error::InvalidCertificate(c) = e else {
+        return e.to_string();
+    };
+    match c {
+        C::UnknownIssuer => {
+            // OpenSSL tells a lone self-signed certificate (18), a chain that
+            // ends in one (19) and a missing issuer (20) apart
+            let top = inter.last().map_or(end, |c| c.as_ref());
+            if certder::self_issued(top) == Some(true) {
+                if inter.is_empty() {
+                    "self-signed certificate".into()
+                } else {
+                    "self-signed certificate in certificate chain".into()
+                }
+            } else {
+                "unable to get local issuer certificate".into()
+            }
+        }
+        C::Expired | C::ExpiredContext { .. } => "certificate has expired".into(),
+        C::NotValidYet | C::NotValidYetContext { .. } => "certificate is not yet valid".into(),
+        C::NotValidForName | C::NotValidForNameContext { .. } => match name {
+            ServerName::IpAddress(_) => "IP address mismatch".into(),
+            _ => "hostname mismatch".into(),
+        },
+        C::Revoked => "certificate revoked".into(),
+        C::BadSignature => "certificate signature failure".into(),
+        // webpki refuses a CA-flagged certificate as the server's before it looks
+        // for an issuer; for a self-issued one OpenSSL says "self-signed certificate"
+        _ if format!("{c:?}").contains("CaUsedAsEndEntity")
+            && inter.is_empty()
+            && certder::self_issued(end) == Some(true) =>
+        {
+            "self-signed certificate".into()
+        }
+        _ => e.to_string(),
+    }
+}
+
+/// A failed handshake in OpenSSL's reason words (ERR_reason_error_string).
+fn handshake_words(e: &rustls::Error) -> String {
+    use rustls::Error as E;
+    match e {
+        // a plain-text greeting where a TLS record should be
+        E::InvalidMessage(rustls::InvalidMessage::InvalidContentType) => {
+            "wrong version number".into()
+        }
+        E::AlertReceived(a) => {
+            use rustls::AlertDescription as A;
+            match a {
+                A::ProtocolVersion => "tlsv1 alert protocol version".into(),
+                A::HandshakeFailure => "sslv3 alert handshake failure".into(),
+                A::InternalError => "tlsv1 alert internal error".into(),
+                A::AccessDenied => "tlsv1 alert access denied".into(),
+                other => format!("tlsv1 alert {other:?}").to_lowercase(),
+            }
+        }
+        E::PeerIncompatible(_) => "unsupported protocol".into(),
+        other => other.to_string(),
+    }
+}
 
 impl ServerCertVerifier for SoftVerify {
     fn verify_server_cert(
@@ -195,15 +289,19 @@ impl ServerCertVerifier for SoftVerify {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let r = match &self.inner {
+        let result = match &self.inner {
             Some(v) => v
                 .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
                 .map(|_| ())
-                .map_err(|e| e.to_string()),
-            None => Err("no CA certificates".to_string()),
+                .map_err(|e| openssl_words(&e, server_name, end_entity.as_ref(), intermediates)),
+            None => Err(NO_CAS.to_string()),
         };
+        let names = pool_rec::tls_clean_names(
+            &certder::names(end_entity.as_ref()),
+            pool_rec::POOL_TLS_NAMES_MAX + 1,
+        );
         if let Ok(mut slot) = LAST_VERIFY.lock() {
-            *slot = Some(r);
+            *slot = Some(VerifyRec { result, names });
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -243,9 +341,44 @@ impl ServerCertVerifier for SoftVerify {
     }
 }
 
+/// Unit tests only: a root store (and "the SSL_CERT_FILE was unusable" flag)
+/// that replaces the process-wide ca_certs choice, so one test process can
+/// try several lists.  Not compiled into the daemon.
+#[cfg(test)]
+pub(crate) static TEST_CA: std::sync::Mutex<Option<(rustls::RootCertStore, bool)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn test_roots() -> Option<rustls::RootCertStore> {
+    TEST_CA.lock().ok()?.as_ref().map(|t| t.0.clone())
+}
+#[cfg(not(test))]
+fn test_roots() -> Option<rustls::RootCertStore> {
+    None
+}
+
+fn ca_explicit_bad() -> bool {
+    #[cfg(test)]
+    if let Some(t) = TEST_CA.lock().ok().and_then(|g| g.as_ref().map(|t| t.1)) {
+        return t;
+    }
+    ca_certs::choice().src == ca_certs::CaSrc::ExplicitBad
+}
+
 fn tls_config() -> Option<Arc<ClientConfig>> {
-    static CFG: OnceLock<Option<Arc<ClientConfig>>> = OnceLock::new();
-    CFG.get_or_init(|| {
+    // unit tests build a fresh one each time (they swap the CA list)
+    #[cfg(test)]
+    let cfg = tls_config_build();
+    #[cfg(not(test))]
+    let cfg = {
+        static CFG: std::sync::OnceLock<Option<Arc<ClientConfig>>> = std::sync::OnceLock::new();
+        CFG.get_or_init(tls_config_build).clone()
+    };
+    cfg
+}
+
+fn tls_config_build() -> Option<Arc<ClientConfig>> {
+    {
         // graviola asserts its CPU features on the first handshake; on a CPU
         // that lacks one, refuse TLS here (the connect fails and is logged)
         // instead of letting that assert take the whole bot down.
@@ -262,9 +395,10 @@ fn tls_config() -> Option<Arc<ClientConfig>> {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SoftVerify {
                 inner: {
-                    let roots = rustls::RootCertStore::from_iter(
-                        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-                    );
+                    // the one CA rule of ca_certs: the host's list; no usable list or an
+                    // unusable SSL_CERT_FILE is an empty store, so nothing
+                    // verifies
+                    let roots = test_roots().unwrap_or_else(ca_certs::root_store);
                     rustls::client::WebPkiServerVerifier::builder_with_provider(
                         Arc::new(roots),
                         provider.clone(),
@@ -280,8 +414,7 @@ fn tls_config() -> Option<Arc<ClientConfig>> {
         // as unverified.  C never resumes; every handshake checks the cert.
         cfg.resumption = rustls::client::Resumption::disabled();
         Some(Arc::new(cfg))
-    })
-    .clone()
+    }
 }
 
 // ---- Server refusals ---------------------------------------------------------
@@ -631,10 +764,11 @@ pub fn server_block_desc(state: &BotState, idx: usize) -> String {
     }
     format!(
         "{} {}",
-        if b.kind == ServerBlockKind::Throttled {
-            "throttled"
-        } else {
-            "banned"
+        match b.kind {
+            ServerBlockKind::Throttled => "throttled",
+            ServerBlockKind::Tls => "TLS refused",
+            ServerBlockKind::NeedsTls => "needs TLS",
+            _ => "banned",
         },
         fmt_secs(b.until - now)
     )
@@ -965,6 +1099,9 @@ pub fn write_raw(state: &mut BotState, line: &[u8]) -> i32 {
             // Nothing queued can be written to a dead link: empty the queue
             // first so disconnect()'s last-chance drain does not retry.
             sendq::clear(state);
+            if state.irc.as_ref().is_some_and(|c| c.plain_first) && !state.irc_attempt_ok {
+                plain_closed_first(state);
+            }
             disconnect(state);
             -1
         }
@@ -1163,7 +1300,24 @@ pub fn connect(state: &mut BotState) {
         None => None,
     };
 
+    // 2.5.7: how this slot is dialed (its J| record; none: 6697 "checking",
+    // any other port plain), and the pool entry reports are about
+    let slot = if once { None } else { pick };
+    let first_port: i32 = ports[0].parse().unwrap_or(0);
+    let tlsm = pool::slot_tls(state, slot, host, first_port);
+    let entry_uuid = match pick {
+        Some(p) if !once && pool::entry_of_slot(state, Some(p)).is_some() => {
+            state.dial_uuid.get(p).cloned().unwrap_or_default()
+        }
+        _ => String::new(),
+    };
     state.irc_dial = Some(IrcDial {
+        rid: 0,
+        tlsm,
+        slot,
+        entry: entry_uuid,
+        tls_refused: 0,
+        tls_reason: String::new(),
         host: host.to_string(),
         ports: ports.iter().map(|p| p.to_string()).collect(),
         port_idx: None,
@@ -1189,9 +1343,23 @@ pub fn connect(state: &mut BotState) {
 /// dial's token and bounded per step by dial_tick (CONNECT_TIMEOUT_SECS a
 /// connect, TLS_HANDSHAKE_TIMEOUT the handshake).  The blocking connect froze
 /// the bot up to 10 s per dead address.  state.irc stays None until the link
-/// is up, so nothing else sees a half-open one.  (Name resolution still
-/// blocks.)
+/// is up, so nothing else sees a half-open one.  Name resolution runs on a
+/// resolver thread (bot_resolve.rs, 2.5.7): the dial waits for its answer with
+/// `rid` set, bounded by bot_resolve::WAIT_SECS; an IP literal needs no lookup
+/// and is answered on the spot.
 pub struct IrcDial {
+    /// the port's name lookup on a resolver thread (bot_resolve), 0 = none
+    rid: u64,
+    /// 2.5.7: the TLS setting of the slot being dialed
+    tlsm: SlotTls,
+    /// the slot dialed, None for a jump outside the list
+    slot: Option<usize>,
+    /// its pool entry (reports), "" = none
+    entry: String,
+    /// addresses whose TLS failed or was refused this attempt
+    tls_refused: i32,
+    /// the last one's reason
+    tls_reason: String,
     host: String,
     ports: Vec<String>,
     /// ports[port_idx] is the port being tried.
@@ -1208,7 +1376,7 @@ pub struct IrcDial {
     /// Some: the connect is done and the TLS handshake is running.
     tls: Option<Box<ClientConnection>>,
     /// When the current step began.
-    started: i64,
+    pub(crate) started: i64,
 }
 
 /// Close the address in flight (and its half-done TLS session).
@@ -1300,6 +1468,7 @@ fn dial_next(state: &mut BotState) {
             return;
         };
         if idx >= d.ports.len() {
+            dial_attempt_end(state);
             state.irc_dial = None;
             return;
         }
@@ -1314,19 +1483,158 @@ fn dial_next(state: &mut BotState) {
             host,
             port
         );
-        let addrs = net::resolve(&host, &port).unwrap_or_default();
-        if let Some(d) = state.irc_dial.as_mut() {
-            d.addrs = addrs;
+        if !dial_resolve_begin(state) {
+            return; // the lookup's answer starts the connects
         }
     }
 }
 
-/// A failed TLS port is not tried further (as before: the rest of its
-/// addresses are skipped).
-fn dial_skip_port(state: &mut BotState) {
+/// The addresses of the port now in ports[port_idx]: a literal at once, a name
+/// on a resolver thread.  True = d.addrs is set (empty when the lookup could
+/// not start); false = the answer is awaited (d.rid).
+fn dial_resolve_begin(state: &mut BotState) -> bool {
+    let Some(d) = state.irc_dial.as_mut() else {
+        return true;
+    };
+    let port = d.port_idx.map(|i| d.ports[i].clone()).unwrap_or_default();
+    d.addrs.clear();
+    d.next = 0;
+    if bot_resolve::literal(&d.host) {
+        d.addrs = bot_resolve::numeric(&d.host, &port).unwrap_or_default();
+        return true;
+    }
+    d.rid = bot_resolve::start(bot_resolve::Class::Irc, &d.host, &port);
+    if d.rid == 0 {
+        let host = d.host.clone();
+        logm!(
+            state,
+            L_INFO,
+            "[WARN] Cannot start a lookup of {}: skipped\n",
+            host
+        );
+        return true;
+    }
+    d.started = now();
+    false
+}
+
+/// The resolver's answer for the port in flight, or its bound: on with the
+/// dial.  Called every tick.
+fn dial_resolve_poll(state: &mut BotState) {
+    let Some(d) = state.irc_dial.as_mut() else {
+        return;
+    };
+    if d.rid == 0 {
+        return;
+    }
+    match bot_resolve::take(d.rid) {
+        bot_resolve::Take::Running => {
+            if now() - d.started <= bot_resolve::WAIT_SECS {
+                return;
+            }
+            bot_resolve::cancel(d.rid);
+            let host = d.host.clone();
+            logm!(
+                state,
+                L_INFO,
+                "[WARN] DNS lookup of {} timed out after {} seconds.\n",
+                host,
+                bot_resolve::WAIT_SECS
+            );
+        }
+        bot_resolve::Take::Done(Ok(addrs)) => {
+            d.addrs = addrs;
+            d.next = 0;
+        }
+        // a failed lookup: no addresses, the next port or the end of the attempt
+        bot_resolve::Take::Done(Err(_)) | bot_resolve::Take::Unknown => {}
+    }
     if let Some(d) = state.irc_dial.as_mut() {
+        d.rid = 0;
+    }
+    dial_next(state);
+}
+
+/// The slot's TLS setting is no longer the one (`sig`) a dial or plain connect
+/// used: a pool or setting push corrected it meanwhile, so a hold would belong
+/// to the old one.
+fn setting_changed(state: &BotState, idx: usize, sig: u8) -> bool {
+    pool::slot_tls_sig(state, idx).is_some_and(|now| now != sig)
+}
+
+/// The attempt is over with no link: when TLS failed or was refused on any
+/// address, the slot is held (300 s, doubling to an hour per strike; cleared
+/// by the next 001), so a bad certificate is not redialed fast.
+fn dial_attempt_end(state: &mut BotState) {
+    let Some(d) = state.irc_dial.as_mut() else {
+        return;
+    };
+    if d.tls_refused <= 0 {
+        return;
+    }
+    let n = d.tls_refused;
+    d.tls_refused = 0;
+    let reason = d.tls_reason.clone();
+    let sig = pool::tls_sig(&d.tlsm);
+    // the slot as the list is now: a pool or order push during the dial moved
+    // it (servers_rebuild follows irc_server_idx; None = a one-off dial)
+    let Some(idx) = d
+        .slot
+        .and(state.irc_server_idx)
+        .filter(|&i| i < state.server_list.len() && i < state.server_blocks.len())
+    else {
+        return;
+    };
+    if setting_changed(state, idx, sig) {
+        return; // corrected during the dial: no hold
+    }
+    let b = &mut state.server_blocks[idx];
+    let strikes = if b.kind == ServerBlockKind::Tls && b.strikes < 32 {
+        b.strikes + 1
+    } else {
+        1
+    };
+    let mut hold = TLS_HOLD_BASE;
+    for _ in 1..strikes {
+        if hold >= TLS_HOLD_MAX {
+            break;
+        }
+        hold *= 2;
+    }
+    hold = hold.min(TLS_HOLD_MAX);
+    b.kind = ServerBlockKind::Tls;
+    b.tls_sig = sig;
+    b.strikes = strikes;
+    b.until = now() + hold;
+    b.reason = trunc_string(&reason, pool_rec::POOL_TLS_REASON_MAX);
+    let name = state.server_list[idx].clone();
+    logm!(
+        state,
+        L_INFO,
+        "[WARN] {}: TLS failed on {} address{} ({}): skipped for {} (strike {})\n",
+        name,
+        n,
+        if n == 1 { "" } else { "es" },
+        reason,
+        fmt_secs(hold),
+        strikes
+    );
+}
+
+/// One address's TLS failed or was refused: counted, and when TLS_ADDR_MAX
+/// have gone the attempt's other addresses are not tried.
+fn dial_tls_refused(state: &mut BotState, reason: &str) {
+    if let Some(d) = state.irc_dial.as_mut() {
+        d.tls_refused += 1;
+        d.tls_reason = trunc_string(reason, pool_rec::POOL_TLS_REASON_MAX);
+    }
+    dial_drop(state);
+    if let Some(d) = state.irc_dial.as_mut()
+        && d.tls_refused >= TLS_ADDR_MAX
+    {
         d.next = d.addrs.len();
     }
+    dial_next(state);
 }
 
 /// A poll event on the dial's token.
@@ -1351,8 +1659,8 @@ fn dial_event(state: &mut BotState) {
         if sock.peer_addr().is_err() {
             return; // still in flight
         }
-        let port_is_tls = d.port_idx.is_some_and(|i| d.ports[i] == "6697");
-        if !port_is_tls {
+        // 2.5.7: the slot's setting decides, on any port
+        if d.tlsm.mode == PoolTlsMode::Off {
             logm!(state, L_INFO, "[INFO] Insecure connection established.\n");
             dial_up(state);
             return;
@@ -1364,7 +1672,7 @@ fn dial_event(state: &mut BotState) {
             ClientConnection::new(cfg, name).ok()
         });
         let Some(conn) = conn else {
-            dial_tls_failed(state);
+            dial_tls_unusable(state);
             return;
         };
         if let Ok(mut slot) = LAST_VERIFY.lock() {
@@ -1383,32 +1691,107 @@ fn dial_event(state: &mut BotState) {
         return;
     };
     match tls_step(sock, tls) {
-        Ok(true) => {
-            logm!(state, L_INFO, "[INFO] Secure TLS connection established.\n");
-            tls_check_result(state);
-            dial_up(state);
-        }
+        Ok(true) => dial_tls_done(state),
         Ok(false) => {}
-        Err(()) => dial_tls_failed(state),
+        Err(why) => dial_tls_error(state, &why),
     }
 }
 
-/// Review 9: the handshake is done; was the certificate good?  Only
-/// recorded: the link stays up, and the log and `status` say so.
-fn tls_check_result(state: &mut BotState) {
-    let r = LAST_VERIFY
-        .lock()
-        .ok()
-        .and_then(|mut s| s.take())
-        .unwrap_or_else(|| Err("no certificate".to_string()));
-    let host = state
-        .irc_dial
-        .as_ref()
-        .map(|d| d.host.clone())
-        .unwrap_or_default();
-    state.irc_tls_verified = r.is_ok();
-    state.irc_tls_why = trunc_string(r.err().as_deref().unwrap_or(""), 96);
-    if state.irc_tls_verified {
+/// What the certificate check says of the handshake that just finished (C
+/// `tls_verdict_t`).
+struct Verdict {
+    /// a certificate, a CA list, a good chain, the right name
+    ok: bool,
+    /// no CA certificates on this host: neither good nor bad
+    noca: bool,
+    reason: String,
+    names: String,
+}
+
+fn tls_verdict() -> Verdict {
+    let rec = LAST_VERIFY.lock().ok().and_then(|mut s| s.take());
+    let Some(r) = rec else {
+        return Verdict {
+            ok: false,
+            noca: false,
+            reason: "no certificate".into(),
+            names: String::new(),
+        };
+    };
+    match r.result {
+        Ok(()) => Verdict {
+            ok: true,
+            noca: false,
+            reason: "ok".into(),
+            names: r.names,
+        },
+        Err(w) if w == NO_CAS => Verdict {
+            ok: false,
+            noca: true,
+            reason: if ca_explicit_bad() {
+                "SSL_CERT_FILE is not usable".into()
+            } else {
+                "no CA certificates on this host".into()
+            },
+            names: r.names,
+        },
+        Err(w) => Verdict {
+            ok: false,
+            noca: false,
+            reason: trunc_string(&w, pool_rec::POOL_TLS_REASON_MAX),
+            names: r.names,
+        },
+    }
+}
+
+/// The handshake is done.  Whatever the setting, the verdict is reported;
+/// verify refuses a certificate that is not good before a byte of IRC goes
+/// out (the name's next address, then the next server); noverify and
+/// "checking" accept it and keep the result for `status`.
+fn dial_tls_done(state: &mut BotState) {
+    let v = tls_verdict();
+    let (host, port0, entry, mode, checking) = {
+        let Some(d) = state.irc_dial.as_ref() else {
+            return;
+        };
+        (
+            d.host.clone(),
+            d.ports.first().cloned().unwrap_or_default(),
+            d.entry.clone(),
+            d.tlsm.mode,
+            d.tlsm.checking,
+        )
+    };
+    let kind = if v.ok {
+        "tlsok"
+    } else if v.noca {
+        "tlsnoca"
+    } else {
+        "tlsbad"
+    };
+    pool::tls_report(state, &entry, kind, &v.reason, &v.names);
+    let names = if v.names.is_empty() {
+        String::new()
+    } else {
+        format!("; names: {}", v.names)
+    };
+    if mode == PoolTlsMode::Verify && !v.ok {
+        logm!(
+            state,
+            L_INFO,
+            "[WARN] TLS certificate of {}:{} NOT accepted ({}{}): tls is verify, so nothing was sent\n",
+            host,
+            port0,
+            v.reason,
+            names
+        );
+        dial_tls_refused(state, &v.reason);
+        return;
+    }
+    logm!(state, L_INFO, "[INFO] Secure TLS connection established.\n");
+    state.irc_tls_verified = v.ok;
+    state.irc_tls_why = trunc_string(&v.reason, 96);
+    if v.ok {
         logm!(
             state,
             L_INFO,
@@ -1419,52 +1802,84 @@ fn tls_check_result(state: &mut BotState) {
         logm!(
             state,
             L_INFO,
-            "[WARN] TLS certificate of {} NOT verified ({}): the link is encrypted, but the server's identity is unchecked.\n",
+            "[WARN] TLS certificate of {} NOT verified ({}{}): the link is encrypted, but the server's identity is unchecked{}\n",
             host,
-            state.irc_tls_why
+            v.reason,
+            names,
+            if checking {
+                " (no tls setting yet: checking)"
+            } else {
+                ""
+            }
         );
     }
+    dial_up(state);
+}
+
+/// The handshake failed outright (a plain server on a TLS setting, a bad
+/// protocol): reported, counted, the name's next address.
+fn dial_tls_error(state: &mut BotState, why: &str) {
+    let (host, port0, entry) = {
+        let Some(d) = state.irc_dial.as_ref() else {
+            return;
+        };
+        (
+            d.host.clone(),
+            d.ports.first().cloned().unwrap_or_default(),
+            d.entry.clone(),
+        )
+    };
+    let why = if why.is_empty() {
+        "TLS handshake failed".to_string()
+    } else {
+        trunc_string(
+            &format!("TLS handshake failed: {why}"),
+            pool_rec::POOL_TLS_REASON_MAX,
+        )
+    };
+    logm!(state, L_INFO, "[WARN] {}:{}: {}\n", host, port0, why);
+    pool::tls_report(state, &entry, "tlserr", &why, "");
+    dial_tls_refused(state, &why);
 }
 
 /// One pass of a non-blocking TLS handshake: Ok(true) done, Ok(false) the
 /// socket would block, Err on a failure or EOF.
-fn tls_step(sock: &mut mio::net::TcpStream, tls: &mut ClientConnection) -> Result<bool, ()> {
+fn tls_step(sock: &mut mio::net::TcpStream, tls: &mut ClientConnection) -> Result<bool, String> {
     loop {
         while tls.wants_write() {
             match tls.write_tls(sock) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(()),
+                Err(e) => return Err(e.to_string()),
             }
         }
         if !tls.is_handshaking() {
             return Ok(true);
         }
         match tls.read_tls(sock) {
-            Ok(0) => return Err(()),
+            Ok(0) => return Err("unexpected eof while reading".into()),
             Ok(_) => {
-                tls.process_new_packets().map_err(|_| ())?;
+                if let Err(e) = tls.process_new_packets() {
+                    // the alert rustls queued for the peer goes out, best effort
+                    while tls.wants_write() && tls.write_tls(sock).is_ok() {}
+                    return Err(handshake_words(&e));
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return Err(()),
+            Err(e) => return Err(e.to_string()),
         }
     }
 }
 
-fn dial_tls_failed(state: &mut BotState) {
-    match crate::updater::tls_unusable_reason() {
-        Some(why) => logm!(state, L_INFO, "[INFO] No TLS: {}.\n", why),
-        None => logm!(
-            state,
-            L_INFO,
-            "[INFO] SSL handshake failed; not trying further ports.\n"
-        ),
+/// No TLS session could be made (this CPU lacks a feature the TLS library
+/// needs): counted as a refused address.
+fn dial_tls_unusable(state: &mut BotState) {
+    if let Some(why) = crate::updater::tls_unusable_reason() {
+        logm!(state, L_INFO, "[INFO] No TLS: {}.\n", why);
     }
-    dial_drop(state);
-    dial_skip_port(state);
-    dial_next(state);
+    dial_tls_refused(state, "TLS could not start");
 }
 
 /// Up: the dial's socket becomes the IRC link and the registration goes out.
@@ -1476,6 +1891,7 @@ fn dial_up(state: &mut BotState) {
         return;
     };
     state.nick_generation_attempt = 0; // a new link starts the alternates over
+    let tls_none = d.tls.is_none();
     if d.tls.is_none() {
         state.irc_tls_verified = false;
         state.irc_tls_why.clear();
@@ -1487,6 +1903,8 @@ fn dial_up(state: &mut BotState) {
         rbuf: Vec::new(),
         discarding: false,
         wbuf: Vec::new(),
+        plain_first: tls_none,
+        plain_sig: pool::tls_sig(&d.tlsm),
         #[cfg(feature = "test-hooks")]
         capture: false,
     });
@@ -1507,6 +1925,7 @@ fn dial_up(state: &mut BotState) {
 /// A step that has not finished in its bound: on to the next address (a TLS
 /// port that stalls is given up like one that fails).
 pub fn dial_tick(state: &mut BotState) {
+    dial_resolve_poll(state);
     let Some(d) = state.irc_dial.as_ref() else {
         return;
     };
@@ -1529,8 +1948,15 @@ pub fn dial_tick(state: &mut BotState) {
             "[INFO] TLS handshake timeout after {} seconds.\n",
             bound
         );
-        dial_drop(state);
-        dial_skip_port(state);
+        // a handshake that stalls is a failed one: counted, the next address
+        let entry = state
+            .irc_dial
+            .as_ref()
+            .map(|d| d.entry.clone())
+            .unwrap_or_default();
+        pool::tls_report(state, &entry, "tlserr", "TLS handshake timed out", "");
+        dial_tls_refused(state, "TLS handshake timed out");
+        return;
     } else {
         logm!(
             state,
@@ -1550,7 +1976,79 @@ pub fn dialing(state: &BotState) -> bool {
 /// Give the dial up entirely (a disconnect, a server change, shutdown).
 pub fn dial_abort(state: &mut BotState) {
     dial_drop(state);
+    if let Some(d) = state.irc_dial.as_ref() {
+        bot_resolve::cancel(d.rid); // a late answer is dropped by its thread
+    }
     state.irc_dial = None;
+}
+
+/// A plain link answered with a TLS alert: the port expects TLS.  Logged,
+/// reported to the hub, the server left for an hour and the next one dialed;
+/// the bot never switches to TLS by itself (the admin sets tls=).
+fn plain_tls_alert(state: &mut BotState) {
+    let idx = state.irc_server_idx;
+    let name = idx
+        .and_then(|i| state.server_list.get(i).cloned())
+        .unwrap_or_else(|| "server".to_string());
+    // a hub-managed bot cannot set it itself: the hub keeps the record it holds
+    let (how, word) = if state.hubs.is_empty() {
+        ("set tls=verify or tls=noverify with: +server", "verify")
+    } else {
+        (
+            "set tls=verify or tls=noverify on the hub: server set",
+            "tls=verify",
+        )
+    };
+    logm!(
+        state,
+        L_INFO,
+        "[WARN] {} answered a plain connect with a TLS alert: this port expects TLS but tls is off; leaving it ({} {} {})\n",
+        name,
+        how,
+        name,
+        word
+    );
+    if let Some(e) = pool::entry_of_slot(state, idx) {
+        let uuid = state.pool[e].s.uuid.clone();
+        pool::tls_report(
+            state,
+            &uuid,
+            "tlsneeds",
+            "plain connect answered with a TLS alert",
+            "",
+        );
+    }
+    if let Some(i) = idx.filter(|&i| i < state.server_list.len() && i < state.server_blocks.len()) {
+        // the setting the plain connect was made under; a setting corrected
+        // while it was in flight (the pool changed after the dial began) has no
+        // hold: the next dial uses the new one at once
+        let sig = state.irc.as_ref().map_or(0, |c| c.plain_sig);
+        if setting_changed(state, i, sig) {
+            disconnect(state);
+            return;
+        }
+        let b = &mut state.server_blocks[i];
+        b.kind = ServerBlockKind::NeedsTls;
+        b.tls_sig = sig;
+        b.strikes = 1;
+        b.until = now() + NEEDS_TLS_HOLD;
+        b.reason = "expects TLS".into();
+    }
+    disconnect(state);
+}
+
+/// A plain link closed before the server sent a byte: only a hint.
+fn plain_closed_first(state: &mut BotState) {
+    let name = state
+        .irc_server_idx
+        .and_then(|i| state.server_list.get(i).cloned())
+        .unwrap_or_else(|| "server".to_string());
+    logm!(
+        state,
+        L_INFO,
+        "[INFO] {} closed the plain connection without a word: it may be a TLS port\n",
+        name
+    );
 }
 
 /// A poll event for the IRC socket.
@@ -1575,6 +2073,9 @@ pub fn handle_event(state: &mut BotState, token: mio::Token, readable: bool, wri
                 L_INFO,
                 "[INFO] Lost connection to server (write error).\n"
             );
+            if state.irc.as_ref().is_some_and(|c| c.plain_first) && !state.irc_attempt_ok {
+                plain_closed_first(state);
+            }
             disconnect(state);
             return;
         }
@@ -1586,11 +2087,32 @@ pub fn handle_event(state: &mut BotState, token: mio::Token, readable: bool, wri
 
 fn handle_read(state: &mut BotState, token: mio::Token) {
     loop {
-        let (outcome, lines) = {
+        let (outcome, lines, alert, first_eof) = {
             let Some(conn) = state.irc.as_mut().filter(|c| c.token == token) else {
                 return;
             };
             let outcome = conn.read();
+            // 2.5.7: the first bytes of a plain link; a TLS alert record (0x15
+            // 0x03 ...) is the server saying it speaks TLS here
+            let was_first = conn.plain_first;
+            let got = !conn.rbuf.is_empty();
+            let alert =
+                was_first && conn.rbuf.len() >= 2 && conn.rbuf[0] == 0x15 && conn.rbuf[1] == 0x03;
+            // C sees a hang-up on the NICK/USER write or as EOF; here the queued
+            // lines leave at once, so the same hang-up often arrives as a reset
+            let first_eof = was_first
+                && !got
+                && match &outcome {
+                    Ok(ReadOutcome::Eof) => true,
+                    Err(e) => matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                    ),
+                    _ => false,
+                };
+            if got || !matches!(outcome, Ok(ReadOutcome::Drained)) {
+                conn.plain_first = false;
+            }
             let _ = conn.flush();
             let mut lines = Vec::new();
             let mut start = 0;
@@ -1619,8 +2141,15 @@ fn handle_read(state: &mut BotState, token: mio::Token) {
                 start += p + 2;
             }
             conn.rbuf.drain(..start);
-            (outcome, lines)
+            (outcome, lines, alert, first_eof)
         };
+        if alert {
+            plain_tls_alert(state);
+            return;
+        }
+        if first_eof && !state.irc_attempt_ok {
+            plain_closed_first(state);
+        }
         if !lines.is_empty() {
             state.last_pong_time = now();
         }
@@ -1662,7 +2191,38 @@ fn handle_read(state: &mut BotState, token: mio::Token) {
 }
 
 /// Once per loop tick: hub watchdog, reconnect, keepalive, nick reclaim.
+/// The CA-list line ca_certs makes on its first use waits here (the logger
+/// has no bot state); check_status logs it.
+static CA_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// ca_certs' logger: the line is queued for the bot's log.
+pub fn ca_log(line: &str) {
+    if let Ok(mut q) = CA_LOG.lock() {
+        q.push(line.to_string());
+    }
+}
+
+fn ca_log_drain(state: &mut BotState) {
+    let lines = std::mem::take(&mut *CA_LOG.lock().unwrap_or_else(|e| e.into_inner()));
+    for l in lines {
+        logm!(state, L_INFO, "{}\n", l);
+    }
+}
+
+/// 2026-12-23 #7: the handshake limits count from the TCP link coming up, not
+/// from the dial's start (a slow name lookup used up the whole budget).  The
+/// lookup and the connect phase stay bounded in hub_client (`hub_resolve_poll`,
+/// `hub_dial_tick`: bot_resolve::WAIT_SECS and HUB_DIAL_TIMEOUT per address).
+fn hub_link_ref(state: &BotState) -> i64 {
+    if state.hub_link_up_at != 0 {
+        state.hub_link_up_at
+    } else {
+        state.last_hub_connect_attempt
+    }
+}
+
 pub fn check_status(state: &mut BotState) {
+    ca_log_drain(state);
     let now = now();
 
     // A hub link with no PONG or data for 120 s has zombied.
@@ -1681,7 +2241,7 @@ pub fn check_status(state: &mut BotState) {
         && state.hub_connected
         && !state.hub_authenticated
         && hub_client::awaiting_challenge(state)
-        && now - state.last_hub_connect_attempt > HUB_DIAL_TIMEOUT
+        && now - hub_link_ref(state) > HUB_DIAL_TIMEOUT
         && !hub_client::data_waiting(state)
     {
         logm!(
@@ -1692,9 +2252,10 @@ pub fn check_status(state: &mut BotState) {
         );
         hub_client::disconnect(state);
     } else if !state.hubs.is_empty()
-        && (state.hub.is_some() || hub_client::dialing(state))
+        && state.hub.is_some()
+        && state.hub_connected
         && !state.hub_authenticated
-        && now - state.last_hub_connect_attempt > HUB_AUTH_TIMEOUT
+        && now - hub_link_ref(state) > HUB_AUTH_TIMEOUT
         && !hub_client::data_waiting(state)
     {
         logm!(
@@ -1923,3 +2484,7 @@ mod tests {
         assert!(!is_single_line("PRIVMSG a :b"));
     }
 }
+
+#[cfg(test)]
+#[path = "irc_dial_tests.rs"]
+mod dial_tests;

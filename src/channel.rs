@@ -1073,11 +1073,13 @@ pub fn key_refresh(c: &mut Chan) {
     // a shorter key must not leave the old key's tail behind (CH-4): the old
     // String is wiped before it is replaced
     zeroize::Zeroize::zeroize(&mut c.key);
-    c.key = if c.l_ts > c.timestamp {
-        c.lkey.clone()
+    let k = if c.l_ts > c.timestamp {
+        &c.lkey
     } else {
-        c.ckey.clone()
+        &c.ckey
     };
+    // a stored ":foo" is the key `foo` on the server (':' is the parameter marker)
+    c.key = k.strip_prefix(':').unwrap_or(k).to_string();
 }
 
 /// The one key check (CG-2); "" = the key was taken off.
@@ -1096,7 +1098,14 @@ pub fn learn(c: &mut Chan, key: &str, modes: u32) -> bool {
         return false;
     }
     // past the c| stamp as well: what was just seen is the key in use
-    c.l_ts = crate::state::lww_next_ts(c.l_ts.max(c.timestamp));
+    let ts = crate::state::lww_next_ts(c.l_ts.max(c.timestamp));
+    // 2026-12-23: after this bot's clock was set back its own older stamps run
+    // ahead of the clock, and "past them" would be a stamp the hubs refuse
+    // (LWW_MAX_FUTURE).  Never stamp past 5 s short of what a hub accepts: an
+    // own record up to there is still beaten, a stamp from the old fast clock
+    // is not chased.
+    let cap = crate::cstr::now() + crate::consts::LWW_MAX_FUTURE - 5;
+    c.l_ts = ts.min(cap);
     c.lkey = key.to_string();
     c.modes = modes;
     key_refresh(c);
@@ -1158,4 +1167,38 @@ pub fn format_k(c: &Chan) -> zeroize::Zeroizing<String> {
         return zeroize::Zeroizing::new(String::new());
     }
     l
+}
+
+#[cfg(test)]
+mod learn_tests {
+    use super::*;
+
+    /// fix1223_bot_clock_probe: a learned key never gets a stamp past what the
+    /// hubs accept (now + LWW_MAX_FUTURE); an own record just short of that is
+    /// still beaten
+    #[test]
+    fn learn_stamp_is_capped_below_the_hubs_future_limit() {
+        let t = crate::cstr::now();
+        let cap = t + crate::consts::LWW_MAX_FUTURE - 5;
+        // the c| stamp is an hour ahead (a stamp from the old fast clock)
+        let mut c = Chan {
+            timestamp: t + 3600,
+            ..Default::default()
+        };
+        assert!(learn(&mut c, "newkey", M_K));
+        assert!(
+            c.l_ts <= cap + 1 && c.l_ts < t + crate::consts::LWW_MAX_FUTURE,
+            "{}",
+            c.l_ts - t
+        );
+        // an own record 200 s ahead is still beaten
+        let mut c = Chan {
+            l_ts: t + 200,
+            lkey: "old".into(),
+            modes: M_K,
+            ..Default::default()
+        };
+        assert!(learn(&mut c, "newer", M_K));
+        assert_eq!(c.l_ts, t + 201);
+    }
 }

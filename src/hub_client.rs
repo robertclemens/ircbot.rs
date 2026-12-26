@@ -17,6 +17,7 @@
 
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::bot_resolve;
 use crate::consts::*;
 use crate::crypto::{self, Key32};
 use crate::cstr::{
@@ -78,6 +79,22 @@ impl HubConn {
 
 #[cfg(feature = "test-hooks")]
 static HUB_CAPTURED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+/// A hub link over a socket the test made (unit tests of the commands).
+#[cfg(test)]
+impl HubConn {
+    pub(crate) fn test_link(sock: mio::net::TcpStream, token: mio::Token) -> HubConn {
+        HubConn {
+            sock,
+            token,
+            rbuf: Vec::new(),
+            roff: 0,
+            wbuf: Vec::new(),
+            #[cfg(feature = "test-hooks")]
+            capture: false,
+        }
+    }
+}
 
 impl HubConn {
     /// Write out what is queued (a test-hooks capture link hands it to the
@@ -682,6 +699,9 @@ fn hub_auth_nonce_wipe(state: &mut BotState) {
 
 fn close_socket(state: &mut BotState) {
     hub_dial_drop(state);
+    if let Some(d) = state.hub_dial.as_ref() {
+        bot_resolve::cancel(d.rid); // a late answer is dropped by its thread
+    }
     state.hub_dial = None;
     if let Some(mut h) = state.hub.take() {
         let _ = state.registry.deregister(&mut h.sock);
@@ -699,6 +719,17 @@ pub fn disconnect(state: &mut BotState) {
         && !state.hub_auth_answered
     {
         hub_auth_dropped(state, state.hub_dial_idx);
+    }
+    if was_up
+        && !state.hub_auth_v2
+        && let Some(h) = state.hub_dial_idx.and_then(|i| state.hubs.get_mut(i))
+        && h.auth_mode == HubAuthMode::Legacy
+    {
+        // 2026-12-23 #2: a legacy link ended; the hub may be 2.5.7 by now.  The
+        // next dial uses v2 again: a real 2.5.6 hub drops that frame once
+        // (hub_auth_dropped -> one legacy try), so it costs one extra attempt
+        // per link and never loops.
+        h.auth_mode = HubAuthMode::V2;
     }
     if state.hub_auth_state == HubAuthState::SentSignature
         && state.hub_auth_closed
@@ -720,6 +751,7 @@ pub fn disconnect(state: &mut BotState) {
     channel::join_gate_hub_down(state); // hm| is this link's word only
     channel::chan_state_hub_down(state); // the next hub link gets the list afresh
     state.irc_link_sent.clear(); // ...and gets the IRC link state again
+    pool::tls_report_hub_down(state); // ...and the certificate check of that link
     state.hub_connect_time = 0;
     state.hub_auth_state = HubAuthState::None;
     state.hub_session_key.wipe();
@@ -965,21 +997,29 @@ fn link_ord_bump(state: &mut BotState) {
     state.link_ord = v;
 }
 
+/// The server name for the presence frame: the one the link reported beats the
+/// configured entry, but only a host name goes into the '|' frame (BA-4).
+fn presence_server(state: &BotState) -> String {
+    let mut server = String::new();
+    if state.status & S_CONNECTED != 0 {
+        if !state.actual_server_name.is_empty()
+            && crate::pool::server_name_ok(&state.actual_server_name)
+        {
+            server = trunc_string(&state.actual_server_name, TREE_SERVER_MAX + 1);
+        } else if let Some(cfg) = state.irc_server_idx.and_then(|i| state.server_list.get(i)) {
+            server = trunc_string(cfg, TREE_SERVER_MAX + 1);
+        }
+    }
+    server
+}
+
 /// Report version / IRC server / start time for the 'bots' tree: when it
 /// changes, on a slow refresh timer, or when forced.
 pub fn send_presence(state: &mut BotState, force: bool) {
     if !link_ready(state) {
         return;
     }
-    // The server name the link reported beats the configured entry.
-    let mut server = String::new();
-    if state.status & S_CONNECTED != 0 {
-        if !state.actual_server_name.is_empty() {
-            server = trunc_string(&state.actual_server_name, TREE_SERVER_MAX + 1);
-        } else if let Some(cfg) = state.irc_server_idx.and_then(|i| state.server_list.get(i)) {
-            server = trunc_string(cfg, TREE_SERVER_MAX + 1);
-        }
-    }
+    let server = presence_server(state);
     let now = now();
     let changed = server != state.presence_server;
     if !force
@@ -1042,9 +1082,9 @@ fn upgrade_field(src: &str) -> String {
 
 /// id|uuid|cur_ver|variant|arch|libc|ready|reason
 /// id|uuid|phase|code|note
-fn send_upgrade_progress(state: &mut BotState, id: &str, status: &str) {
+fn send_upgrade_progress(state: &mut BotState, id: &str, status: &str) -> bool {
     let payload = format!("{id}|{}|{status}", state.bot_uuid);
-    send_frame(state, CMD_UPGRADE_PROGRESS, payload.as_bytes());
+    send_frame(state, CMD_UPGRADE_PROGRESS, payload.as_bytes())
 }
 
 pub fn stage_tick(state: &mut BotState) {
@@ -1096,15 +1136,31 @@ fn stage_report(state: &mut BotState) {
     let fell_back = status.starts_with("staged|") && status.contains("; the ");
     let level = if fell_back { L_INFO } else { L_DEBUG };
     logm!(state, level, "[UPGRADE] Stage of {}: {}\n", id, status);
-    send_upgrade_progress(state, &id, &status);
+    if !send_upgrade_progress(state, &id, &status) {
+        updater::stage_unsaid();
+    }
 }
 
 /// id: get the build ready.  Only a run we said ready to.
+/// Stale: the PREPARE is past its absolute bound, or the link it was heard on
+/// is gone and nothing of the run has been heard for the TTL since (2026-12-23).
+fn prepare_stale(state: &BotState, t: i64) -> bool {
+    t - state.upgrade_prepared > UPGRADE_PREPARE_MAX
+        || (state.upgrade_link != state.link_ord && t - state.upgrade_alive > UPGRADE_PREPARE_TTL)
+}
+
+fn upgrade_alive_note(state: &mut BotState) {
+    state.upgrade_alive = now();
+    state.upgrade_link = state.link_ord;
+}
+
 fn handle_upgrade_stage(state: &mut BotState, payload: &str) {
     let id = payload.split('|').next().unwrap_or("");
     if id.is_empty() || state.upgrade_id != id {
         return;
     }
+    // A STAGE of the run this bot acknowledged is a sign of life of that run.
+    upgrade_alive_note(state);
     updater::stage_start(id, &state.upgrade_target, &state.upgrade_variant);
 }
 
@@ -1306,6 +1362,8 @@ fn handle_upgrade_prepare(state: &mut BotState, payload: &str) {
             variant.to_string()
         };
         state.upgrade_prepared = now();
+        state.upgrade_alive = state.upgrade_prepared;
+        state.upgrade_link = state.link_ord;
     }
     // The artifact kind is chosen from the manifest at COMMIT, so f[3] is
     // read for the wire format's sake and not used here.
@@ -1357,7 +1415,7 @@ fn handle_upgrade_commit(state: &mut BotState, payload: &str) {
         send_upgrade_result(state, &id, "skip", "commit version differs from prepare");
         return;
     }
-    if now() - state.upgrade_prepared > UPGRADE_PREPARE_TTL {
+    if prepare_stale(state, now()) {
         state.upgrade_id.clear();
         send_upgrade_result(state, &id, "skip", "prepare expired");
         return;
@@ -1422,6 +1480,7 @@ fn handle_upgrade_abort(state: &mut BotState, payload: &str) {
     state.upgrade_id.clear();
     state.upgrade_commit_wait.clear();
     state.upgrade_prepared = 0;
+    state.upgrade_alive = 0;
     // Only the run that installed the build we are running may take it back.
     // A bot that refused the COMMIT (a bad hash, no .ircbot.pass) never moved,
     // and its <exe>.prev is the build from before an earlier, completed run:
@@ -3003,6 +3062,7 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
     let mut has_trust_set = false;
     let mut has_access_lines = false;
     let mut has_pool_lines = false;
+    let mut has_tls_lines = false;
     for l in payload.split('\n') {
         let b = l.as_bytes();
         if l.starts_with("uf|") || l.starts_with("uc|") {
@@ -3013,6 +3073,7 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
                 b'm' => has_mask_lines = true,
                 b'T' => has_trust_set = true,
                 b'N' | b'S' | b'R' => has_pool_lines = true,
+                b'J' => has_tls_lines = true,
                 _ => {}
             }
         }
@@ -3035,8 +3096,14 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
     let saved_uchans = saved(&mut state.uchan_records, has_access_lines);
     // N|/S|: the hub sends its whole pool (always with an N|), so it
     // replaces ours; the old text tells whether anything changed.
+    // 2026-12-23: a 2.5.6 hub never sends J|: the cached TLS records of servers
+    // still in the new pool are kept
+    let mut tls_keep = None;
     let pool_before = if has_pool_lines {
         let b = pool::format_lines(state);
+        if !has_tls_lines && !state.hub_auth_v2 {
+            tls_keep = Some(pool::tls_keep_begin(state));
+        }
         pool::clear(state);
         b
     } else {
@@ -3150,8 +3217,9 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
             },
             b'b' => sync_bot_line(state, data, &mut listed),
             b'T' => false, // end of the complete trusted-bot list: swept below
-            // N|/S|/R|: the server pool and this bot's order (pool.rs)
-            b'N' | b'S' | b'R' => {
+            // N|/S|/R|: the server pool and this bot's order (pool.rs); J|: a
+            // pool server's TLS setting (2.5.7; a 2.5.6 bot logs and skips it)
+            b'N' | b'S' | b'J' | b'R' => {
                 if b[0] == b'N' {
                     state.pool_hub_seen = true;
                 }
@@ -3264,6 +3332,9 @@ pub fn process_config_data(state: &mut BotState, payload: &str) {
     updates += user_table_changes(state, &saved_users);
     updates += mask_table_changes(state, &saved_masks);
     updates += access_table_changes(state, &saved_uflags, &saved_uchans);
+    if let Some(kept) = tls_keep {
+        pool::tls_keep_end(state, kept);
+    }
     if has_pool_lines && pool::format_lines(state) != pool_before {
         updates += 1;
         pool::changed(state);
@@ -3370,7 +3441,7 @@ fn chan_elect_do(state: &mut BotState, payload: &str) {
             Fmt::Lit("|"),
             Fmt::Set(63, P),
             Fmt::Lit("|"),
-            Fmt::Set(31, P),
+            Fmt::Set(118, P),
             Fmt::Lit("|"),
             Fmt::Set(255, b"|\r\n"),
         ],
@@ -3934,7 +4005,7 @@ fn handle_response(state: &mut BotState, cmd: u8, payload: &str) {
                     Fmt::Lit("|"),
                     Fmt::Set(15, P),
                     Fmt::Lit("|"),
-                    Fmt::Set(64, b"|\r\n"),
+                    Fmt::Set(65, b"|\r\n"),
                 ],
             );
             if r.len() == 3 {
@@ -4154,8 +4225,41 @@ pub fn connect(state: &mut BotState) {
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    let addrs = match net::resolve(host, port) {
-        Ok(a) => a,
+    // An address literal is answered at once; a name goes to a resolver thread
+    // (bot_resolve.rs) and the dial goes on when hub_dial_tick has its answer.
+    let (host, port) = (host.to_string(), port.to_string());
+    state.hub_dial = Some(HubDial {
+        original: hub_original,
+        addrs: Vec::new(),
+        next: 0,
+        conn: None,
+        started: 0,
+        rid: 0,
+        host: host.clone(),
+    });
+    if bot_resolve::literal(&host) {
+        let ans = bot_resolve::numeric(&host, &port);
+        hub_resolved(state, &host, ans);
+        return;
+    }
+    let rid = bot_resolve::start(bot_resolve::Class::Hub, &host, &port);
+    if rid == 0 {
+        hub_resolved(
+            state,
+            &host,
+            Err("Temporary failure in name resolution".into()),
+        );
+        return;
+    }
+    if let Some(d) = state.hub_dial.as_mut() {
+        d.rid = rid;
+        d.started = crate::cstr::now();
+    }
+}
+
+/// The hub's address is resolved: dial it, or the attempt failed.
+fn hub_resolved(state: &mut BotState, host: &str, ans: bot_resolve::Answer) {
+    match ans {
         Err(e) => {
             logm!(
                 state,
@@ -4164,19 +4268,39 @@ pub fn connect(state: &mut BotState) {
                 host,
                 e
             );
+            state.hub_dial = None;
             state.hub_connecting = false;
             attempt_failed(state);
-            return;
         }
+        Ok(addrs) => {
+            if let Some(d) = state.hub_dial.as_mut() {
+                d.addrs = addrs;
+                d.next = 0;
+            }
+            hub_dial_next(state);
+        }
+    }
+}
+
+/// The lookup of a hub name in flight: its answer, or its bound.
+fn hub_resolve_poll(state: &mut BotState) {
+    let Some(d) = state.hub_dial.as_mut() else {
+        return;
     };
-    state.hub_dial = Some(HubDial {
-        original: hub_original,
-        addrs,
-        next: 0,
-        conn: None,
-        started: 0,
-    });
-    hub_dial_next(state);
+    let ans = match bot_resolve::take(d.rid) {
+        bot_resolve::Take::Running => {
+            if now() - d.started <= bot_resolve::WAIT_SECS {
+                return;
+            }
+            bot_resolve::cancel(d.rid);
+            Err("the lookup timed out".to_string())
+        }
+        bot_resolve::Take::Done(a) => a,
+        bot_resolve::Take::Unknown => Err("Temporary failure in name resolution".to_string()),
+    };
+    d.rid = 0;
+    let host = d.host.clone();
+    hub_resolved(state, &host, ans);
 }
 
 /// Review 16: the hub dial in flight (C hub_client.c g_dial_*).  connect()
@@ -4185,11 +4309,15 @@ pub fn connect(state: &mut BotState) {
 /// that does not answer in HUB_DIAL_TIMEOUT is given up for the next, as the
 /// blocking dial did.  state.hub stays None until the link is up.
 pub struct HubDial {
+    /// the hub name's lookup on a resolver thread (bot_resolve), 0 = none
+    rid: u64,
+    /// the name looked up (the log line)
+    host: String,
     original: String,
     addrs: Vec<std::net::SocketAddr>,
     next: usize,
     conn: Option<(mio::net::TcpStream, mio::Token)>,
-    started: i64,
+    pub(crate) started: i64,
 }
 
 /// Hubs that can be dialed (a pinned key): bit i = hubs[i].
@@ -4325,6 +4453,10 @@ fn hub_dial_event(state: &mut BotState) {
 
 /// The address in flight past HUB_DIAL_TIMEOUT: on to the next.
 fn hub_dial_tick(state: &mut BotState) {
+    if state.hub_dial.as_ref().is_some_and(|d| d.rid != 0) {
+        hub_resolve_poll(state);
+        return;
+    }
     let Some(d) = state.hub_dial.as_ref() else {
         return;
     };
@@ -4352,6 +4484,8 @@ fn hub_dial_up(state: &mut BotState) {
         capture: false,
     });
     state.hub_connected = true;
+    // 2026-12-23 #7: the handshake limits start here, not at the lookup
+    state.hub_link_up_at = now();
     state.hub_authenticated = false;
     state.hub_auth_state = HubAuthState::None;
     state.current_hub = d.original;
@@ -4925,7 +5059,172 @@ fn handle_ack(state: &mut BotState, body: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    /// BA-4: a server name with a '|' never reaches the presence frame
+    #[test]
+    fn presence_server_is_a_host_name() {
+        let mut s = crate::state::BotState::for_test();
+        s.status |= crate::state::S_CONNECTED;
+        s.actual_server_name = "x|1|c|on|18446744073709551614".into();
+        assert_eq!(super::presence_server(&s), "");
+        s.actual_server_name = "irc.example.net".into();
+        assert_eq!(super::presence_server(&s), "irc.example.net");
+    }
+
     use super::*;
+
+    /// DL-12 (fix1224_bot_hub_probe): an election op for a nick of 31..39
+    /// characters (what the roster holds) is carried out, 40 is refused
+    #[test]
+    fn chan_do_takes_a_roster_length_nick() {
+        assert_eq!(CHAN_DO_NICK_MAX, MAX_MEMBER_NICK - 1);
+        for (len, ok) in [
+            (9, true),
+            (30, true),
+            (31, true),
+            (35, true),
+            (39, true),
+            (40, false),
+            (60, false),
+        ] {
+            let nick: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+            let mut st = BotState::for_test();
+            let i = channel::add(&mut st, "#c").unwrap();
+            st.chans[i].status = ChanStatus::In;
+            st.chans[i].i_am_opped = true;
+            chan_elect_do(&mut st, &format!("e1|op|#c|ADMIN|{nick}|"));
+            let needle = format!("Opping {nick} in #c");
+            let seen = (0..6).any(|l| st.log.ring_entries(l).iter().any(|x| x.contains(&needle)));
+            assert_eq!(seen, ok, "nick of {len}");
+            if !ok {
+                // a cut nick must not be acted on instead
+                let any =
+                    (0..6).any(|l| st.log.ring_entries(l).iter().any(|x| x.contains("Opping ")));
+                assert!(!any, "nick of {len}");
+            }
+            assert_eq!(chan_do_nick_ok(&nick), ok);
+        }
+    }
+
+    /// a legal 39-character nick of "|" arrives escaped (117 bytes): acted on; 40 refused
+    #[test]
+    fn chan_do_takes_an_escaped_nick() {
+        for (n, ok) in [(39usize, true), (40, false)] {
+            let mut st = BotState::for_test();
+            let i = channel::add(&mut st, "#c").unwrap();
+            st.chans[i].status = ChanStatus::In;
+            st.chans[i].i_am_opped = true;
+            chan_elect_do(&mut st, &format!("e1|op|#c|ADMIN|{}|", "%7C".repeat(n)));
+            let seen = (0..6).any(|l| st.log.ring_entries(l).iter().any(|x| x.contains("Opping ")));
+            assert_eq!(seen, ok, "escaped nick of {n}");
+        }
+    }
+
+    /// fix1223_upg_bot_probe ttl_rule (024): 6 h absolute; on the same hub link
+    /// the age alone does not expire a PREPARE; after a link change 900 s without
+    /// a sign of life does; a STAGE of the run renews it
+    #[test]
+    fn prepare_age_rule() {
+        let t = now();
+        let mut st = BotState::for_test();
+        st.upgrade_id = "run1".into();
+        st.link_ord = 5;
+        st.upgrade_prepared = t - 2000;
+        st.upgrade_alive = t - 2000;
+        st.upgrade_link = 5;
+        assert!(
+            !prepare_stale(&st, t),
+            "same link: a long run stays commitable"
+        );
+        st.upgrade_prepared = t - UPGRADE_PREPARE_MAX - 1;
+        st.upgrade_alive = t;
+        assert!(prepare_stale(&st, t), "6 h bound");
+        st.upgrade_prepared = t - 2000;
+        st.upgrade_alive = t - 2000;
+        st.link_ord = 6; // reconnected
+        assert!(prepare_stale(&st, t), "link changed, silent 2000 s");
+        st.upgrade_alive = t - 100;
+        assert!(!prepare_stale(&st, t), "link changed, young");
+        // a STAGE of that run renews it (and takes the link)
+        st.upgrade_alive = t - 2000;
+        upgrade_alive_note(&mut st); // what handle_upgrade_stage does for this run
+        assert!(!prepare_stale(&st, now()) && st.upgrade_link == 6);
+        // a STAGE of another run does not
+        st.upgrade_alive = t - 2000;
+        st.upgrade_link = 5;
+        handle_upgrade_stage(&mut st, "other|x");
+        assert!(prepare_stale(&st, now()));
+    }
+
+    /// fix1223_bot_hub_probe legacy (#2): a legacy link that was up ends -> the next
+    /// dial uses v2 again; a link that never came up, or a v2 link, changes nothing
+    #[test]
+    fn legacy_link_ending_goes_back_to_the_v2_handshake() {
+        let mk = |mode: HubAuthMode, up: bool, v2: bool| {
+            let mut st = BotState::for_test();
+            st.retired = true;
+            st.hubs.push(crate::state::HubEntry {
+                addr: "hub.test:4000".into(),
+                auth_mode: mode,
+                ..Default::default()
+            });
+            st.hub_dial_idx = Some(0);
+            st.hub_authenticated = up;
+            st.hub_auth_v2 = v2;
+            disconnect(&mut st);
+            st.hubs[0].auth_mode
+        };
+        assert_eq!(mk(HubAuthMode::Legacy, true, false), HubAuthMode::V2);
+        assert_eq!(mk(HubAuthMode::Legacy, false, false), HubAuthMode::Legacy);
+        assert_eq!(mk(HubAuthMode::V2, true, true), HubAuthMode::V2);
+    }
+
+    /// fix1223_bot_hub_probe l1: a config from a 2.5.6 hub (N|/S| but no J|, legacy
+    /// link) keeps the cached TLS records of servers still in the pool; a 2.5.7
+    /// (v2) hub's config replaces them; a server no longer pooled loses its record
+    #[test]
+    fn config_without_j_lines_from_a_legacy_hub_keeps_tls_records() {
+        let srv = |host: &str| crate::pool_rec::PoolSrv {
+            uuid: crate::pool_rec::srv_uuid(crate::pool_rec::POOL_DEFAULT_NET, host, 6697).unwrap(),
+            net_id: crate::pool_rec::POOL_DEFAULT_NET.into(),
+            host: host.into(),
+            port: 6697,
+            weight: 1,
+            ..Default::default()
+        };
+        let (a, b) = (srv("a.example.net"), srv("b.example.net"));
+        let line = |s: &crate::pool_rec::PoolSrv| {
+            format!("S|{}|10\n", crate::pool_rec::srv_format(s).unwrap())
+        };
+        let mk = |v2: bool| {
+            let mut st = BotState::for_test();
+            st.retired = true;
+            st.hub_auth_v2 = v2;
+            for s in [&a, &b] {
+                assert!(pool::ingest_line(
+                    &mut st,
+                    b'S',
+                    &format!("{}|10", crate::pool_rec::srv_format(s).unwrap())
+                ));
+                assert!(pool::ingest_line(
+                    &mut st,
+                    b'J',
+                    &format!("{}|verify|admin|add|20", s.uuid)
+                ));
+            }
+            assert_eq!(st.pool_tls.len(), 2);
+            st
+        };
+        // legacy link: the new pool holds only a
+        let mut st = mk(false);
+        process_config_data(&mut st, &line(&a));
+        assert_eq!(st.pool.len(), 1);
+        assert_eq!(st.pool_tls.len(), 1, "a's record kept, b's dropped");
+        assert_eq!(st.pool_tls[0].t.uuid, a.uuid);
+        // a v2 hub's config without J| replaces them
+        let mut st = mk(true);
+        process_config_data(&mut st, &line(&a));
+        assert!(st.pool_tls.is_empty());
+    }
 
     /// A state holding a current key and a pending rekey; `retired` keeps
     /// config writes off the disk.

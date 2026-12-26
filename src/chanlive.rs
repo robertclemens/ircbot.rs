@@ -19,6 +19,21 @@ pub fn isupport_reset(state: &mut BotState) {
     crate::cstr::set_casemap(crate::cstr::Casemap::Rfc1459);
 }
 
+pub fn is_channel(state: &BotState, name: &str) -> bool {
+    name.as_bytes()
+        .first()
+        .is_some_and(|c| state.isup.chantypes.as_bytes().contains(c))
+}
+
+pub fn valid_new_user_name(state: &BotState, name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && !name.starts_with(['#', '&'])
+        && !is_channel(state, name)
+        && name
+            .bytes()
+            .all(|c| (0x21..=0x7e).contains(&c) && !b"*?!@|:%,".contains(&c))
+}
+
 fn all_digits(s: &str) -> bool {
     !s.is_empty() && s.len() <= 6 && s.bytes().all(|c| c.is_ascii_digit())
 }
@@ -42,6 +57,20 @@ pub(crate) fn isupport_token(is: &mut Isupport, tok: &str) {
     };
 
     match name {
+        "CHANTYPES" => {
+            if neg {
+                is.chantypes = CHANTYPES_DEFAULT.into();
+            } else if tok.contains('=')
+                && val.len() <= CHANTYPES_MAX
+                && val.bytes().enumerate().all(|(i, c)| {
+                    (0x21..=0x7e).contains(&c)
+                        && !b",:|".contains(&c)
+                        && !val.as_bytes()[..i].contains(&c)
+                })
+            {
+                is.chantypes = val.into();
+            }
+        }
         "CASEMAPPING" => {
             use crate::cstr::{Casemap, set_casemap};
             set_casemap(match val {

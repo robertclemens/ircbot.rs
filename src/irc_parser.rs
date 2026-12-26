@@ -108,9 +108,21 @@ fn handle_mode_change(state: &mut BotState, channel: &str, modes: &str, args: &s
                     // the mode job puts the stored key back; learn nothing
                 } else if adding {
                     if let Some(arg) = current_arg {
-                        *seen_key = trunc_string(arg, MAX_KEY);
-                        seen_modes |= M_K;
-                        touched = true;
+                        if arg.len() >= MAX_KEY {
+                            // a cut key is no key: never stored, saved or handed to other bots (BB-2)
+                            logm!(
+                                state,
+                                L_INFO,
+                                "[MODE] The key of {} is {} bytes, more than this bot keeps ({}); not learned\n",
+                                channel,
+                                arg.len(),
+                                MAX_KEY - 1
+                            );
+                        } else {
+                            *seen_key = trunc_string(arg, MAX_KEY);
+                            seen_modes |= M_K;
+                            touched = true;
+                        }
                     }
                 } else {
                     // -k clears the key regardless of its argument.
@@ -483,7 +495,7 @@ fn on_nick_refused(state: &mut BotState, command: &str, params: &str) {
     let mut t = Tok::new(params);
     t.next(" ");
     let refused = t.next(" ");
-    if refused.is_some_and(|r| r.starts_with('#') || r.starts_with('&')) {
+    if refused.is_some_and(|r| chanlive::is_channel(state, r)) {
         return;
     }
     // 432 is final for that nick on this server: stop re-sending it.
@@ -550,7 +562,7 @@ fn on_mode(state: &mut BotState, prefix: Option<&str>, params: &str) {
     let (Some(target), Some(modes)) = (target, modes) else {
         return;
     };
-    if !(target.starts_with('#') || target.starts_with('&')) {
+    if !chanlive::is_channel(state, target) {
         return;
     }
     let learned = handle_mode_change(state, target, modes, args);
@@ -649,7 +661,7 @@ fn on_who_reply(state: &mut BotState, params: &str) {
 fn on_end_of_who(state: &mut BotState, params: &str) {
     let Some(ch) = second_tok(params) else { return };
     // end of `WHO <nick>`: a nick no 352 answered for is not on IRC
-    if !ch.starts_with('#') && !ch.starts_with('&') {
+    if !chanlive::is_channel(state, ch) {
         channel::invite_check_end(state, ch);
     }
     let Some(ci) = channel::find(state, ch) else {
@@ -820,11 +832,14 @@ fn on_privmsg(state: &mut BotState, prefix: &str, params: &str) {
         return;
     };
 
-    if dest.starts_with(['#', '&']) {
+    if chanlive::is_channel(state, dest) {
         // text to a channel: only the flood counters look at it
         if let (Some(u), Some(h)) = (user, host) {
             chanflood::on_text(state, dest, nick, u, h, message);
         }
+        return;
+    }
+    if !irc_eq(dest, &state.current_nick) {
         return;
     }
     let src_nuh = match (user, host) {
@@ -885,7 +900,7 @@ fn on_notice(state: &mut BotState, prefix: &str, params: &str) {
     else {
         return;
     };
-    if dest.starts_with(['#', '&']) {
+    if chanlive::is_channel(state, dest) {
         chanflood::on_text(state, dest, nick, user, host, message);
     } else if irc_eq(dest, &state.current_nick) && !message.starts_with('\x01') {
         // IP-2: every client's NOTICE counts, a nick ending in "Serv" too:
@@ -1006,5 +1021,24 @@ fn on_nick(state: &mut BotState, prefix: &str, params: &str) {
     request_own_hostmask(state);
     if irc_eq(&state.current_nick, &state.target_nick) {
         state.nick_generation_attempt = 0;
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// BB-2 (fix1224b_bot_irc_probe): a key too long to keep is not learned cut
+    #[test]
+    fn a_key_over_the_limit_is_not_learned() {
+        let mut s = BotState::for_test();
+        let ci = crate::channel::add(&mut s, "#c").unwrap();
+        s.chans[ci].is_managed = true;
+        let long = "0123456789012345678901234567890123456789";
+        assert!(!handle_mode_change(&mut s, "#c", "+k", long));
+        assert!(s.chans[ci].key.is_empty());
+        let ok = "012345678901234567890123456789"; // 30 bytes
+        assert!(handle_mode_change(&mut s, "#c", "+k", ok));
+        assert_eq!(s.chans[ci].key, ok);
     }
 }

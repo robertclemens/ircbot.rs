@@ -239,16 +239,27 @@ fn parse_cfg_chan(data: &str) -> Option<(String, String, String, i64)> {
     (parsed >= 2).then_some((chan, key, op, ts))
 }
 
+fn config_read_error(filename: &str, err: &std::io::Error) -> String {
+    format!(
+        "[CFG] Failed to read {filename}: {}\n",
+        nix::errno::Errno::from_raw(err.raw_os_error().unwrap_or(0)).desc()
+    )
+}
+
 /// Read and decrypt the config file (PBKDF2_ITERATIONS only).
-fn decrypt_file(state: &BotState, password: &str, filename: &str) -> Option<Zeroizing<Vec<u8>>> {
-    let mut f = fs::File::open(filename).ok()?;
+fn decrypt_file(state: &BotState, password: &[u8], filename: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let mut f = match fs::File::open(filename) {
+        Ok(f) => f,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                logm!(state, L_INFO, "{}", config_read_error(filename, &err));
+            }
+            return None;
+        }
+    };
     let mut data = Vec::new();
-    if f.read_to_end(&mut data).is_err() {
-        logm!(
-            state,
-            L_INFO,
-            "[CFG] Error: Could not read the full contents of the config file.\n"
-        );
+    if let Err(err) = f.read_to_end(&mut data) {
+        logm!(state, L_INFO, "{}", config_read_error(filename, &err));
         return None;
     }
     if data.len() < SALT_SIZE {
@@ -271,7 +282,7 @@ fn decrypt_file(state: &BotState, password: &str, filename: &str) -> Option<Zero
         );
         return None;
     }
-    let key = crypto::derive_config_key(password.as_bytes(), salt, PBKDF2_ITERATIONS);
+    let key = crypto::derive_config_key(password, salt, PBKDF2_ITERATIONS);
     if let Some(pt) = crypto::gcm_decrypt_detached(key.as_ref(), iv, &[], ct, tag) {
         cfg_key_keep(salt, &key);
         return Some(pt);
@@ -496,7 +507,7 @@ fn version_check(state: &BotState, filename: &str, text: &str) -> bool {
 
 /// config_load(): false when the file is missing, does not decrypt, or lacks
 /// a nick, server or ident.
-pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
+pub fn load(state: &mut BotState, password: &[u8], filename: &str) -> bool {
     refusal_set(String::new());
     if let Ok(md) = fs::metadata(filename) {
         let mode = md.permissions().mode();
@@ -601,8 +612,9 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
                     }
                 }
             }
-            // N|/S|/R|: the hub's server pool and our order, cached (pool.rs)
-            b'N' | b'S' | b'R' => {
+            // N|/S|/R|: the hub's server pool and our order, cached (pool.rs);
+            // J|: the pool servers' TLS settings (2.5.7; a 2.5.6 bot skips the line)
+            b'N' | b'S' | b'J' | b'R' => {
                 if !crate::pool::ingest_line(state, typ, data) {
                     logm!(
                         state,
@@ -610,6 +622,12 @@ pub fn load(state: &mut BotState, password: &str, filename: &str) -> bool {
                         "[CFG] Ignoring invalid {}| line\n",
                         typ as char
                     );
+                }
+            }
+            // j|: the local servers' TLS settings (2.5.7)
+            b'j' => {
+                if !crate::pool::local_tls_ingest(state, data) {
+                    logm!(state, L_INFO, "[CFG] Ignoring invalid j| line\n");
                 }
             }
             // P|1: local s| already offered to the pool
@@ -1134,7 +1152,7 @@ pub(crate) fn serialize(state: &BotState) -> Option<Zeroizing<String>> {
 /// Serialize and encrypt to CONFIG_FILE through a 0600 temp file and a
 /// rename.  Does NOT push to the hub.
 /// true when the file was written (a retired bot writes nothing: false).
-fn write_file(state: &BotState, password: &str) -> bool {
+fn write_file_do(state: &BotState, password: &[u8]) -> bool {
     if state.retired {
         return false; // wiped on the hub's order: stays gone
     }
@@ -1142,7 +1160,9 @@ fn write_file(state: &BotState, password: &str) -> bool {
         return false;
     }
     let Some(plaintext) = serialize(state) else {
-        eprintln!("[CFG] Config exceeds {MAX_CONFIG_SIZE} bytes; NOT written (old config kept).");
+        save_fail(format!(
+            "config exceeds {MAX_CONFIG_SIZE} bytes; not written, old config kept"
+        ));
         return false;
     };
     if plaintext.is_empty() {
@@ -1155,17 +1175,17 @@ fn write_file(state: &BotState, password: &str) -> bool {
         None => {
             let mut salt = [0u8; SALT_SIZE];
             if !crypto::random_bytes(&mut salt) {
-                eprintln!("[CFG] RNG/KDF failure; aborting config write.");
+                save_fail("RNG/KDF failure; config write aborted".to_string());
                 return false;
             }
-            let key = crypto::derive_config_key(password.as_bytes(), &salt, PBKDF2_ITERATIONS);
+            let key = crypto::derive_config_key(password, &salt, PBKDF2_ITERATIONS);
             cfg_key_keep(&salt, &key);
             (salt, key)
         }
     };
     let mut iv = [0u8; GCM_IV_LEN];
     if !crypto::random_bytes(&mut iv) {
-        eprintln!("[CFG] RNG/KDF failure; aborting config write.");
+        save_fail("RNG/KDF failure; config write aborted".to_string());
         return false;
     }
     let Some((ct, tag)) =
@@ -1188,7 +1208,7 @@ fn write_file(state: &BotState, password: &str) -> bool {
     {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("[CFG] Failed to open {temp_file} for writing: {e}");
+            save_fail(format!("failed to open {temp_file} for writing: {e}"));
             return false;
         }
     };
@@ -1200,18 +1220,85 @@ fn write_file(state: &BotState, password: &str) -> bool {
         && f.sync_all().is_ok();
     drop(f);
     if !ok {
-        eprintln!("[CFG] Failed to write config, keeping old config intact");
+        save_fail("failed to write the config; old config kept".to_string());
         let _ = fs::remove_file(&temp_file);
         return false;
     }
     if let Err(e) = fs::rename(&temp_file, CONFIG_FILE) {
-        eprintln!("[CFG] Failed to rename {temp_file} to {CONFIG_FILE}: {e}");
+        save_fail(format!(
+            "failed to rename {temp_file} to {CONFIG_FILE}: {e}"
+        ));
         let _ = fs::remove_file(&temp_file);
         return false;
     }
     crypto::fsync_parent(CONFIG_FILE);
     CONFIG_SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
+}
+
+/// BA-2: why the last save failed, how many have, and the pause before a retry.
+/// The text still goes to stderr (gone after daemonize), so the first failure of
+/// a run and the next success are also logged at INFO by `write_file`.
+static SAVE_WHY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static SAVE_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAVE_FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SAVE_RETRY_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn save_fail(why: String) {
+    eprintln!("[CFG] {why}");
+    *SAVE_WHY.lock().unwrap_or_else(|e| e.into_inner()) = why;
+}
+
+pub fn save_failures() -> u64 {
+    SAVE_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn save_why() -> String {
+    SAVE_WHY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// CONFIG_SAVE_RETRY_S have passed (monotonic) since a failed save.
+pub fn save_retry_due() -> bool {
+    crate::sendq::mono_ms() >= SAVE_RETRY_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One place for the outcome: INFO on the first failure and when saving works
+/// again; the caller keeps config_dirty and retries after the pause.
+fn write_file(state: &BotState, password: &[u8]) -> bool {
+    if state.retired {
+        return false;
+    }
+    SAVE_WHY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let ok = write_file_do(state, password);
+    save_outcome(state, ok, password.len() < MAX_PASS);
+    ok
+}
+
+/// What a save's outcome does: `real` is false for a refused password (not a
+/// disk failure).
+fn save_outcome(state: &BotState, ok: bool, real: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !ok && real {
+        let mut why = SAVE_WHY.lock().unwrap_or_else(|e| e.into_inner());
+        if why.is_empty() {
+            *why = "the config was not written".to_string();
+        }
+        SAVE_FAILURES.fetch_add(1, Relaxed);
+        SAVE_RETRY_MS.store(
+            crate::sendq::mono_ms() + CONFIG_SAVE_RETRY_S * 1000,
+            Relaxed,
+        );
+        if !SAVE_FAILING.swap(true, Relaxed) {
+            logm!(
+                state,
+                L_INFO,
+                "[CFG] The config could not be saved: {}; the change is kept in memory and saving is retried\n",
+                *why
+            );
+        }
+    } else if ok && SAVE_FAILING.swap(false, Relaxed) {
+        logm!(state, L_INFO, "[CFG] The config is saved again\n");
+    }
 }
 
 /// How many writes have reached the disk.  A write that fails keeps the old file
@@ -1222,8 +1309,11 @@ pub fn saves() -> u64 {
 }
 
 /// config_write(): save, then push to the hub when authenticated.
-pub fn write(state: &mut BotState, password: &str) -> bool {
+pub fn write(state: &mut BotState, password: &[u8]) -> bool {
     let ok = write_file(state, password);
+    if !ok && !state.retired {
+        state.config_dirty = true;
+    }
     if !state.hubs.is_empty() && state.hub_authenticated {
         hub_client::push_config(state);
     }
@@ -1234,18 +1324,88 @@ pub fn write(state: &mut BotState, password: &str) -> bool {
 /// then the hub push (what `write` adds) runs with `&mut`.
 pub fn write_with_state_pass(state: &mut BotState) -> bool {
     let ok = write_file(state, state.startup_pass());
+    if !ok && !state.retired {
+        state.config_dirty = true;
+    }
     if !state.hubs.is_empty() && state.hub_authenticated {
         hub_client::push_config(state);
     }
     ok
 }
 
-pub fn write_local_with_state_pass(state: &BotState) {
-    let _ = write_file(state, state.startup_pass());
+/// A failed save keeps the change dirty: the main loop retries (BA-2).
+pub fn write_local_with_state_pass(state: &mut BotState) -> bool {
+    let ok = write_file(state, state.startup_pass());
+    if !ok && !state.retired {
+        state.config_dirty = true;
+    }
+    ok
 }
 
 #[cfg(test)]
 mod tests {
+    /// BA-2 (fix1224b_bot_save_probe): a refused save is logged once, counted,
+    /// paused; the next success is logged
+    #[test]
+    fn failed_save_is_logged_once_and_paused() {
+        let s = crate::state::BotState::for_test();
+        let log = |n: &str| (0..6).any(|i| s.log.ring_entries(i).iter().any(|l| l.contains(n)));
+        let before = super::save_failures();
+        *super::SAVE_WHY.lock().unwrap() = "failed to open x.tmp for writing: denied".into();
+        super::save_outcome(&s, false, true);
+        super::save_outcome(&s, false, true);
+        assert_eq!(super::save_failures() - before, 2);
+        let count = (0..6)
+            .flat_map(|i| s.log.ring_entries(i))
+            .filter(|l| l.contains("could not be saved: failed to open x.tmp"))
+            .count();
+        assert_eq!(count, 1, "once, not per try");
+        assert!(!super::save_retry_due(), "paused CONFIG_SAVE_RETRY_S");
+        assert!(!log("saved again"));
+        super::save_outcome(&s, true, true);
+        assert!(log("saved again"));
+        let n = super::save_failures();
+        super::save_outcome(&s, false, false); // a refused password is no disk failure
+        assert_eq!(super::save_failures(), n);
+    }
+
+    /// BA-3: the file holds the ceiling the hub may push, not a flat 1 MB
+    #[test]
+    fn save_limit_holds_the_hub_ceiling() {
+        const _: () = assert!(crate::consts::MAX_CONFIG_SIZE >= crate::consts::MAX_CONFIG_PAYLOAD);
+        let mut s = crate::state::BotState::for_test();
+        let now = crate::cstr::now();
+        for i in 0..64 {
+            let c = format!("#channel-{i:02}");
+            let ci = crate::channel::add(&mut s, &c).unwrap();
+            s.chans[ci].is_managed = true;
+            s.chans[ci].timestamp = now;
+        }
+        for i in 0..64 {
+            for k in 0..100 {
+                let d = format!(
+                    "#channel-{i:02}|*!*spam{k:04}@host-{:03}-{i:03}.dynamic.broadband.example.net|{}||11111111-1111-4111-8111-111111111111|flood: more than 8 lines in 10 seconds (automatic ban)|add|{now}",
+                    k % 250,
+                    now + 86400
+                );
+                crate::chancfg::apply_b_line(&mut s, &d);
+            }
+        }
+        let text = super::serialize(&s).expect("a full ban table is saved");
+        assert!(text.len() > 1024 * 1024, "more than the old 1 MB limit");
+    }
+
+    #[test]
+    fn config_read_error_includes_path_and_cause() {
+        assert_eq!(
+            super::config_read_error(
+                "fixture.cnf",
+                &std::io::Error::from_raw_os_error(nix::libc::EACCES)
+            ),
+            "[CFG] Failed to read fixture.cnf: Permission denied\n"
+        );
+    }
+
     use super::*;
 
     /// RCC-1 / D1: a record that fits raw but not once escaped is refused at

@@ -4,12 +4,16 @@
 //! `ircbot::<module>` (as they call irchub.rs).  Module map against the C
 //! tree: docs/ARCHITECTURE_RUST.md.
 
+#![cfg(unix)] // the bot is Linux-only; bot-auth.exe builds without it
 #![forbid(unsafe_code)]
 
 pub mod access;
 pub mod auth;
 pub mod bot_comms;
+pub mod bot_resolve;
 pub mod botflood;
+pub mod ca_certs;
+pub mod certder;
 // Shared byte for byte with irchub.rs: the hub half (diff) is unused here.
 pub mod cfg_delta;
 pub mod chancfg;

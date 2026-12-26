@@ -17,7 +17,7 @@
 //! ```
 
 use std::io::{self, Write};
-use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -54,11 +54,16 @@ fn utf8() -> bool {
     *U.get_or_init(|| {
         let v = ["LC_ALL", "LC_CTYPE", "LANG"]
             .iter()
-            .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+            .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
             .unwrap_or_default();
-        let low: String = v.chars().take(63).collect::<String>().to_ascii_lowercase();
-        low.contains("utf-8") || low.contains("utf8")
+        names_utf8(v.as_bytes())
     })
+}
+
+/// The first 63 raw bytes of a locale value name UTF-8 (ASCII case-insensitive).
+fn names_utf8(v: &[u8]) -> bool {
+    let low = v[..v.len().min(63)].to_ascii_lowercase();
+    low.windows(5).any(|w| w == b"utf-8") || low.windows(4).any(|w| w == b"utf8")
 }
 
 pub fn g(g: Glyph) -> &'static str {
@@ -165,55 +170,57 @@ pub fn err(text: &str) {
     out(&format!("    {} {text}\n", g(Glyph::Fail)));
 }
 
-/// One line, its ending dropped, cut to `cap`-1 bytes (C fgets + drain).
-fn read_line(cap: usize) -> Zeroizing<String> {
-    crate::secret::stdin_line(cap).unwrap_or_else(|| {
-        EOF.store(true, Ordering::Relaxed);
-        Zeroizing::new(String::new())
-    })
+use crate::secret::{InputError, Locked};
+
+fn answer(cap: usize) -> Option<Zeroizing<String>> {
+    match crate::secret::stdin_answer(cap) {
+        Ok(line) => Some(line),
+        Err(InputError::Invalid | InputError::Long) => {
+            err("enter printable ASCII within the field length");
+            None
+        }
+        Err(InputError::End | InputError::Io(_)) => {
+            EOF.store(true, Ordering::Relaxed);
+            Some(Zeroizing::default())
+        }
+    }
 }
 
 pub fn ask(label: &str, cap: usize) -> Zeroizing<String> {
-    out(&format!("    {} ", pad(label, CLI_LABEL_W)));
-    flush();
-    read_line(cap)
+    loop {
+        out(&format!("    {} ", pad(label, CLI_LABEL_W)));
+        flush();
+        if let Some(line) = answer(cap) {
+            return line;
+        }
+    }
 }
 
-/// No echo; the line then shows a fixed run of dots, never the length.  The
-/// bool is false when the answer was longer than `cap`-1 bytes (CF2-1: the
-/// caller refuses it, never uses the cut start).
-pub fn ask_secret(label: &str, cap: usize) -> (Zeroizing<String>, bool) {
-    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+/// No echo; the line then shows a fixed run of dots, never the length.
+pub fn ask_secret<const N: usize>(label: &str) -> Result<Locked<N>, InputError> {
     out(&format!("    {} ", pad(label, CLI_LABEL_W)));
     flush();
-    let stdin = io::stdin();
-    let old = tcgetattr(stdin.as_fd()).ok();
-    if let Some(o) = &old {
-        let mut t = o.clone();
-        t.local_flags.remove(LocalFlags::ECHO);
-        let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &t);
+    let result = crate::secret::hidden_line(false);
+    if !matches!(result, Err(InputError::Io(_) | InputError::Invalid)) {
+        out(&format!("{}\n", g(Glyph::Secret).repeat(8)));
     }
-    let v = crate::secret::stdin_line_fit(cap).unwrap_or_else(|| {
-        EOF.store(true, Ordering::Relaxed);
-        (Zeroizing::new(String::new()), true)
-    });
-    if let Some(o) = &old {
-        let _ = tcsetattr(stdin.as_fd(), SetArg::TCSANOW, o);
-    }
-    out(&format!("{}\n", g(Glyph::Secret).repeat(8)));
-    v
+    result
 }
 
 pub fn ask_yes(label: &str, dflt: bool) -> bool {
-    out(&format!(
-        "    {label} {} ",
-        if dflt { "(Y/n)" } else { "(y/N)" }
-    ));
-    flush();
-    let a = read_line(16);
-    match a.as_bytes().first() {
-        None => dflt,
-        Some(c) => *c == b'y' || *c == b'Y',
+    loop {
+        out(&format!(
+            "    {label} {} ",
+            if dflt { "(Y/n)" } else { "(y/N)" }
+        ));
+        flush();
+        if let Some(line) = answer(16) {
+            return !eof()
+                && match line.as_bytes().first() {
+                    None => dflt,
+                    Some(c) => *c == b'y' || *c == b'Y',
+                };
+        }
     }
 }
 
@@ -247,6 +254,19 @@ pub fn short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locale_match_is_raw_bytes_first_63() {
+        assert!(names_utf8(b"en_US.UTF-8"));
+        assert!(names_utf8(b"\xff\xfe.utf8"));
+        let mut v = vec![b'x'; 59];
+        v.extend_from_slice(b"utf8");
+        assert!(names_utf8(&v));
+        let mut v = vec![0xc3u8; 60];
+        v.extend_from_slice(b"utf8");
+        assert!(!names_utf8(&v));
+        assert!(!names_utf8(b"C"));
+    }
 
     /// The chunk `wrap` would cut first, by the same loop (CF2-2).
     #[test]

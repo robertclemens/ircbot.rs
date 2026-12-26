@@ -11,7 +11,7 @@ pub const BOT_NAME: &str = "ircbot.rs by trojanman";
 /// made against.
 pub const BOT_VERSION: &str = match option_env!("IRCBOT_VERSION") {
     Some(v) => v,
-    None => "2.5.6",
+    None => "2.5.7",
 };
 pub const PASS_FILE: &str = ".ircbot.pass"; // machine-bound password file
 /// PBKDF2-HMAC-SHA256 rounds for the .ircbot.cnf and .ircbot.pass keys
@@ -55,6 +55,9 @@ pub const UPGRADE_PREV_SUFFIX: &str = ".prev";
 pub const UPGRADE_TIDY_SECS: i64 = 7 * 86400;
 /// How long a CMD_UPGRADE_PREPARE stays commitable.
 pub const UPGRADE_PREPARE_TTL: i64 = 900;
+/// The absolute bound on one PREPARE: a COMMIT this long after it is refused
+/// whatever else holds (bot.h UPGRADE_PREPARE_MAX).
+pub const UPGRADE_PREPARE_MAX: i64 = 21600;
 /// The upgrade ops list's buffer, NUL included (bot.h UPGRADE_OPS_MAX).
 pub const UPGRADE_OPS_MAX: usize = 1024;
 /// Per-transfer budget (seconds) for the manifest read a PREPARE answer
@@ -70,10 +73,10 @@ pub const UPGRADE_WATCH_SECS: u32 = 20;
 /// channel it held ops in before, opped — at most this long (seconds), then
 /// it reports "ok" anyway with what is missing (bot.h UPGRADE_OPS_WAIT).
 pub const UPGRADE_OPS_WAIT: i64 = 180;
-/// The oldest upgrade target: anything below 2.5.5 cannot link with a 2.5.6
-/// hub (MESH_MIN_VERSION 2.5.5), and below 2.5.0 cannot read this config or
+/// The oldest upgrade target: anything below 2.5.6 cannot link with a 2.5.7
+/// hub (MESH_MIN_VERSION 2.5.6), and below 2.5.0 cannot read this config or
 /// pass file (PBKDF2 600k since 2.5.0; bot.h UPGRADE_TARGET_MIN).
-pub const UPGRADE_TARGET_MIN: &str = "2.5.5";
+pub const UPGRADE_TARGET_MIN: &str = "2.5.6";
 
 /// Fragments of the updater errors that mean a bad RELEASE (not this bot's own
 /// refusal).  The updater builds its messages from these and
@@ -91,6 +94,9 @@ pub const UPD_MARK_URL: &str = "untrusted artifact URL";
 /// exceeds CFG_READ_FLOOR, so a build an upgrade fails back to reads it.
 /// CFG_VERSION_LINE_SINCE: the first version that writes the line; a config
 /// without one predates it and is refused once the floor reaches it (bot.h).
+/// 2.5.7 keeps CFG_READ_FLOOR at 2.5.5 on purpose: a 2.5.6 node writes the
+/// line only with its first config write after it starts (no write at load),
+/// so it can still hold a config without one when 2.5.7 replaces it.
 pub const CFG_READ_FLOOR: &str = "2.5.5";
 pub const CFG_MIN_READER: &str = "2.5.5";
 pub const CFG_VERSION_LINE_SINCE: &str = "2.5.6";
@@ -179,6 +185,8 @@ pub const MAX_POOL_TOMBS: usize = 64;
 /// pool.rs tests that the two agree.
 pub const POOL_N_LINE_MAX_CFG: usize = 2 + 16 + 32 + 64 + 8 * (64 + 1) + 4 + 3 + 3 + 20 + 16;
 pub const POOL_S_LINE_MAX_CFG: usize = 2 + 36 + 16 + 253 + 5 + 3 + 4 + 8 + 64 + 3 + 20 + 16;
+/// pool_rec::POOL_J_LINE_MAX (2.5.7): one J| per S| entry.
+pub const POOL_J_LINE_MAX_CFG: usize = 2 + 36 + 1 + 8 + 1 + 5 + 1 + 3 + 1 + 20 + 16;
 /// pool_rec::POOL_R_LINE_MAX: the hubs' R| server order.
 pub const POOL_R_LINE_MAX_CFG: usize = 2 + 8 + 4 + 4 + 3 + 4 + 64 * (36 + 1) + 20 + 16;
 /// pool_rec::POOL_IU_LINES_MAX: the hub's I| and U| lines (2.5.7 PL-2, HP-1).
@@ -186,6 +194,8 @@ pub const POOL_IU_LINES_MAX_CFG: usize =
     (2 + 3 * (46 + 1 + 253 + 1) + 20 + 16) + (2 + 1 + 1 + 20 + 16);
 pub const POOL_RECORDS_MAX: usize = MAX_NETWORKS * POOL_N_LINE_MAX_CFG
     + (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_S_LINE_MAX_CFG
+    + (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_J_LINE_MAX_CFG // 2.5.7: one J| per S|
+    + MAX_SERVERS * POOL_J_LINE_MAX_CFG // the local servers' j| settings (.cnf only)
     + POOL_R_LINE_MAX_CFG;
 /// s between "no usable server" warnings
 pub const POOL_IDLE_WARN_EVERY: i64 = 3600;
@@ -284,6 +294,8 @@ pub const NONCE_CACHE_SIZE: usize = 4096;
 /// replays once it is forgotten (it was 60 against a 120 s window).
 pub const NONCE_TTL_SECONDS: i64 = 2 * B2_TS_SKEW + 1;
 pub const CONFIG_WRITE_DEBOUNCE_S: i64 = 5;
+/// Pause (monotonic) after a failed save, BA-2.
+pub const CONFIG_SAVE_RETRY_S: i64 = 30;
 
 // ---- Passwordless transport labels (shared with utils/ and irchub) ---------
 pub const A2A_LABEL: &str = "ircbot-A2A-v1";
@@ -325,7 +337,9 @@ pub const HUB_KEY_RAW_LEN: usize = 64; // Ed25519(32) || X25519(32)
 pub const COMBINED_KEY_B64: usize = 88;
 pub const MAX_HUB_KEY_SIZE: usize = 128;
 pub const MAX_OPT_FLAGS: usize = 32;
-pub const MAX_CONFIG_SIZE: usize = 1024 * 1024;
+/// The saved file: what the hub may push plus this bot's own records (BA-3).
+pub const CFG_LOCAL_SLACK: usize = 64 * 1024;
+pub const MAX_CONFIG_SIZE: usize = MAX_CONFIG_PAYLOAD + CFG_LOCAL_SLACK;
 
 // ---- Logging --------------------------------------------------------------------
 pub const NUM_LOG_LEVELS: usize = 6;
@@ -400,7 +414,7 @@ pub const CMD_CHAN_PROBE_ACK: u8 = 0x6E;
 pub const CMD_CHAN_DO: u8 = 0x6F;
 pub const CMD_CHAN_DONE: u8 = 0x70;
 /// A nick the hub hands us, any network.
-pub const CHAN_DO_NICK_MAX: usize = 30;
+pub const CHAN_DO_NICK_MAX: usize = MAX_MEMBER_NICK - 1;
 // 2.5.4 `channel who` (irchub docs/plans/2026-11-21_channel_who_plan.md):
 // election kind "who" -- any bot in the channel whose WHO list is complete
 // (315 seen) is ready, ops not needed.  The picked bot sends its view as
@@ -420,8 +434,9 @@ pub const CMD_CHAN_WHO: u8 = 0x95;
 /// Mirrors irchub/hub.h.
 pub const CMD_SERVER_REPORT: u8 = 0x86;
 /// Bot -> hub, volatile, gated like CMD_SERVER_REPORT: the IRC link's state.
-///   <net_id>|<entry_uuid or ->|<connecting|up|down|idle>|<vs>
-/// vs (servers the bot sees friends on, split detection) is empty until 2.5.5.
+///   net|entry|link|network|why (link: connecting/up/down/idle).
+/// Entry may be empty or "-", and network and why may be empty, "-" or
+/// omitted (unknown network or no reason).
 /// Mirrors irchub/hub.h.
 pub const CMD_BOT_IRC_LINK: u8 = 0x96;
 // 0x85: reserved (an unreleased load view, replaced by the R| order).
@@ -493,6 +508,13 @@ pub const HUB_SYNC_WAIT: i64 = 10;
 pub const NETCHECK_WAIT: i64 = 30;
 /// s a wrong-network server is skipped
 pub const WRONGNET_HOLD: i64 = 3600;
+/// s a server whose TLS failed is skipped, doubling per strike
+pub const TLS_HOLD_BASE: i64 = 300;
+pub const TLS_HOLD_MAX: i64 = 3600;
+/// s a TLS-only port is skipped after a plain connect met an alert
+pub const NEEDS_TLS_HOLD: i64 = 3600;
+/// TLS failures tried on one attempt (one name's addresses)
+pub const TLS_ADDR_MAX: i32 = 8;
 /// s a slot that failed is passed over
 pub const POOL_FAIL_AVOID: i64 = 120;
 /// S| push frames split at line boundaries
@@ -551,6 +573,8 @@ pub const CHAN_EVENT_TRACK: usize = 32; // dedupe slots (oldest replaced)
 
 // 005 (RPL_ISUPPORT) values this bot uses; reset on every disconnect.
 pub const ISUPPORT_MODES_DEFAULT: i32 = 3;
+pub const CHANTYPES_DEFAULT: &str = "#&";
+pub const CHANTYPES_MAX: usize = 16;
 pub const ISUPPORT_MODES_MAX: i32 = 12;
 pub const NICKLEN_DEFAULT: i32 = 30;
 pub const MAXLIST_DEFAULT: i32 = 100;
@@ -667,6 +691,8 @@ pub const CMD_ACTIVITY_REPLY: u8 = 0x6B;
 pub const ACTIVITY_BUCKET: i64 = 3600;
 /// Hub times further ahead than this are refused.
 pub const ACTIVITY_MAX_FUTURE: i64 = 300;
+/// How far ahead of its clock a hub accepts a replicated record's stamp.
+pub const LWW_MAX_FUTURE: i64 = 300;
 pub const ACTIVITY_QUERY_TIMEOUT: i64 = 3;
 pub const MAX_ACTIVITY_QUERIES: usize = 4;
 pub const ACTIVITY_REQ_ID_MAX: usize = 32;
@@ -730,4 +756,5 @@ pub const CRON_BUSY_RETRY_SPAN: u64 = 21; // 10..30 s
 /// A node says it is staging this often.
 pub const UPGRADE_STAGE_BEAT: u64 = 20;
 /// A stage no COMMIT came for is removed.
-pub const UPGRADE_STAGE_KEEP: u64 = 900;
+/// Kept as long as its PREPARE can still be committed (M-12).
+pub const UPGRADE_STAGE_KEEP: u64 = UPGRADE_PREPARE_MAX as u64;

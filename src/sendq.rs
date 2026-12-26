@@ -202,6 +202,54 @@ fn utf8_cut(s: &[u8], len: usize) -> usize {
 /// The second of the last "line cut" debug note.
 static CUT_SAID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+/// What a protection line is about, as (mode letter, argument) pairs: a MODE
+/// line has one per mode letter without its sign and with its argument (`o a`,
+/// `h a`, `k key`, `l`, `n`, `t`; a limit's value is not part of it), a KICK has one pair, its nick.  Two lines are about the same thing when
+/// they share a channel and a pair; a packed `+ooo a b c` has three (BB-3).
+fn about(l: &[u8]) -> (&[u8], Vec<(u8, &[u8])>) {
+    let mut words = l.split(|&c| c == b' ').filter(|w| !w.is_empty());
+    let (Some(verb), Some(chan)) = (words.next(), words.next()) else {
+        return (l, Vec::new());
+    };
+    let head_end = chan.as_ptr() as usize - l.as_ptr() as usize + chan.len();
+    let head = &l[..head_end];
+    let Some(ms) = words.next() else {
+        return (head, Vec::new());
+    };
+    if verb != b"MODE" {
+        return (head, vec![(0, ms)]);
+    }
+    let mut pairs: Vec<(u8, &[u8])> = Vec::new();
+    let mut plus = true;
+    for &c in ms {
+        if pairs.len() >= 16 {
+            break;
+        }
+        match c {
+            b'+' => plus = true,
+            b'-' => plus = false,
+            b'o' | b'v' | b'h' | b'b' | b'e' | b'I' | b'q' | b'a' | b'k' => {
+                pairs.push((c, words.next().unwrap_or(&[])));
+            }
+            b'l' if plus => {
+                let _ = words.next(); // the limit is replaced by the newest: not part of the subject
+                pairs.push((c, &[]));
+            }
+            _ => pairs.push((c, &[])),
+        }
+    }
+    if pairs.is_empty() {
+        pairs.push((0, &[])); // "MODE #c" alone
+    }
+    (head, pairs)
+}
+
+fn same_subject(a: &[u8], b: &[u8]) -> bool {
+    let (ha, pa) = about(a);
+    let (hb, pb) = about(b);
+    ha == hb && pa.iter().any(|p| pb.contains(p))
+}
+
 /// Queue one finished line (ends in CRLF).  Lane by verb: PONG / registration
 /// -> proto, MODE changes / KICK -> protection, the rest -> other.  Drains at
 /// once while credit lasts.  Returns len, or -1 when it had to be dropped.
@@ -236,13 +284,20 @@ pub fn enqueue(state: &mut BotState, line: &[u8]) -> i32 {
         }
     }
     // The sweep asks for the same KICK / MODE again while the first is still
-    // waiting for its turn: one copy in the queue is enough.
-    if lane == SENDQ_LANE_PROT
-        && state.sendq.q[lane]
+    // waiting for its turn: one copy in the queue is enough.  Only the NEWEST
+    // line for the same channel and subject counts: `+o a`, `-o a`, `+o a` must
+    // end as +o, so the third is not a copy of the first (BB-3).
+    if lane == SENDQ_LANE_PROT {
+        let same = state.sendq.q[lane]
             .iter()
-            .any(|w| w.len() == body + 2 && w[..body] == line[..body])
-    {
-        return len as i32;
+            .rev()
+            .find(|w| same_subject(&w[..w.len().saturating_sub(2)], &line[..body]));
+        if let Some(w) = same
+            && w.len() == body + 2
+            && w[..body] == line[..body]
+        {
+            return len as i32;
+        }
     }
     if !make_room(state, lane) {
         state.sendq.dropped += 1;
@@ -489,6 +544,61 @@ mod tests {
         enqueue(&mut st, b"PRIVMSG #c :hi\r\n");
         enqueue(&mut st, b"PRIVMSG #c :hi\r\n");
         assert_eq!(st.sendq.total, 5);
+    }
+
+    /// BB-3 (fix1224b_bot_irc_probe): +o a, -o a, +o a: the third is not a copy of
+    /// the first, only of the newest line for that channel and subject
+    #[test]
+    fn mode_flip_flop_is_not_a_duplicate() {
+        let mut st = BotState::for_test();
+        hold(&mut st);
+        enqueue(&mut st, b"MODE #c +o a\r\n");
+        enqueue(&mut st, b"MODE #c -o a\r\n");
+        enqueue(&mut st, b"MODE #c +o a\r\n");
+        assert_eq!(st.sendq.total, 3);
+        enqueue(&mut st, b"MODE #c +o a\r\n"); // a real copy of the newest
+        assert_eq!(st.sendq.total, 3);
+        enqueue(&mut st, b"MODE #c +l 20\r\n");
+        enqueue(&mut st, b"MODE #c -l\r\n");
+        enqueue(&mut st, b"MODE #c +l 20\r\n");
+        assert_eq!(st.sendq.total, 6);
+        enqueue(&mut st, b"MODE #d +o a\r\n"); // another channel
+        assert_eq!(st.sendq.total, 7);
+    }
+
+    /// R5 (second review): repeats of argument-less modes and of modes that share
+    /// a subject stop again; a packed line shares pairs with single ones
+    #[test]
+    fn repeated_modes_stop_again() {
+        let groups: [(&[&str], usize); 3] = [
+            (
+                &[
+                    "MODE #c +n",
+                    "MODE #c +t",
+                    "MODE #c -k bad",
+                    "MODE #c +k good",
+                ],
+                4,
+            ),
+            (&["MODE #c -o a", "MODE #c -h a"], 2),
+            (&["MODE #c +ooo a b c"], 1),
+        ];
+        for (lines, want) in groups {
+            let mut st = BotState::for_test();
+            hold(&mut st);
+            for _ in 0..20 {
+                for l in lines {
+                    enqueue(&mut st, format!("{l}\r\n").as_bytes());
+                }
+            }
+            assert_eq!(st.sendq.total, want, "{lines:?}");
+        }
+        let mut st = BotState::for_test();
+        hold(&mut st);
+        for l in ["MODE #c +o b", "MODE #c -oo a b", "MODE #c +o b"] {
+            enqueue(&mut st, format!("{l}\r\n").as_bytes());
+        }
+        assert_eq!(st.sendq.total, 3);
     }
 
     #[test]

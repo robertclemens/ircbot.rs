@@ -463,7 +463,7 @@ fn b2_send(
             state,
             L_DEBUG,
             "[BOT-COMM] Relaying {} to {} via hub\n",
-            command,
+            command_word(command),
             target_nick
         );
         sent_via_hub = hub_client::relay_bot_command(state, &tb.uuid, &line);
@@ -488,10 +488,16 @@ fn b2_send(
             L_DEBUG,
             "[BOT-COMM] Sending ~B2 PRIVMSG to {}: {}\n",
             target_nick,
-            command
+            command_word(command)
         );
         ircf!(state, "PRIVMSG {} :{}\r\n", target_nick, line);
     }
+}
+
+/// The command word: all that is logged of a command, whose arguments can hold
+/// a channel key (KEYIS, BA-5).
+fn command_word(command: &str) -> &str {
+    command.split(' ').next().unwrap_or("")
 }
 
 /// To a trusted bot addressed by nick (its mask's nick part).
@@ -552,7 +558,15 @@ pub fn user_chan_fallback(
 
 #[cfg(test)]
 mod tests {
-    use super::envelope_parse;
+    use super::{command_word, envelope_parse};
+
+    /// BA-5: only the command word is logged, never a key after it
+    #[test]
+    fn only_the_command_word_is_logged() {
+        assert_eq!(command_word("KEYIS #chan s3cretKEY"), "KEYIS");
+        assert_eq!(command_word("OPME"), "OPME");
+        assert_eq!(command_word(""), "");
+    }
 
     #[test]
     fn envelope_shapes() {

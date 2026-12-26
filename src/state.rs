@@ -13,6 +13,7 @@ use crate::dcc::DccSession;
 use crate::hub_client::HubConn;
 use crate::irc_client::IrcConn;
 use crate::logging::Logger;
+use crate::logm;
 use crate::secret::Locked;
 
 pub const S_CONNECTED: u32 = 1 << 0;
@@ -464,6 +465,8 @@ pub struct Isupport {
     pub modes: i32,
     /// MAXLIST for 'b' (or MAXBANS), 0 = unknown.
     pub maxlist_b: i32,
+    /// CHANTYPES= may explicitly advertise no channel types.
+    pub chantypes: String,
     /// PREFIX=(ohv)@%+ -> "ohv"
     pub prefix_modes: String,
     /// ... -> "@%+"
@@ -485,6 +488,7 @@ impl Default for Isupport {
         Isupport {
             modes: ISUPPORT_MODES_DEFAULT,
             maxlist_b: 0,
+            chantypes: CHANTYPES_DEFAULT.into(),
             prefix_modes: "ov".into(),
             prefix_syms: "@+".into(),
             cm_a: "beI".into(),
@@ -809,6 +813,10 @@ pub enum ServerBlockKind {
     BannedPerm,
     /// its NETWORK= is not this network's (pool.rs netcheck)
     WrongNet,
+    /// every address failed TLS (certificate refused under verify, handshake)
+    Tls,
+    /// a plain connect got a TLS alert: the port expects TLS
+    NeedsTls,
 }
 
 /// One S| record as held by the bot (pool.rs).
@@ -816,6 +824,35 @@ pub enum ServerBlockKind {
 pub struct PoolEntry {
     pub s: crate::pool_rec::PoolSrv,
     pub ts: i64,
+}
+
+/// One J| record (a server's TLS setting, 2.5.7) with its stamp.
+#[derive(Clone, Debug, Default)]
+pub struct PoolTlsRec {
+    pub t: crate::pool_rec::PoolTls,
+    pub ts: i64,
+}
+
+/// The last handshake's certificate-check report (C `g_tls_last`).
+#[derive(Clone, Debug, Default)]
+pub struct TlsLast {
+    /// "" = none
+    pub entry: String,
+    pub payload: String,
+    /// this hub link has it
+    pub sent: bool,
+}
+
+/// The TLS setting in force for a dial slot (pool.rs slot_tls).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotTls {
+    /// what the dial does (checking = noverify + report)
+    pub mode: crate::pool_rec::PoolTlsMode,
+    /// no record, on the TLS default port: any certificate, result reported
+    pub checking: bool,
+    /// a record said so
+    pub have: bool,
+    pub by_auto: bool,
 }
 
 /// Per-server ban/throttle hold, parallel to server_list (runtime only).  A
@@ -830,6 +867,8 @@ pub struct ServerBlock {
     pub last_fail: i64,
     /// last attempt here (the R| pace gap)
     pub last_dial: i64,
+    /// Tls / NeedsTls: `pool::tls_sig` of the setting the hold was set under
+    pub tls_sig: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -978,6 +1017,13 @@ pub struct BotState {
     pub local_servers: Vec<String>,
     /// The hub's server pool, cached in the .cnf (N|/S| lines).
     pub pool: Vec<PoolEntry>,
+    /// 2.5.7: the hub's J| records (cached in the .cnf as J|), replaced with
+    /// the pool; and the local servers' settings (j| in the .cnf, keyed by the
+    /// derived uuid of host:port), which a hub's pool never touches.
+    pub pool_tls: Vec<PoolTlsRec>,
+    pub local_tls: Vec<PoolTlsRec>,
+    /// the last certificate-check handshake's report, for the next hub link
+    pub tls_last: TlsLast,
     /// POOL_DEFAULT_NET's N| record
     pub pool_net: crate::pool_rec::PoolNet,
     pub pool_net_ts: i64,
@@ -1203,6 +1249,9 @@ pub struct BotState {
     pub hub_auth_answered: bool,
     pub hub_auth_closed: bool,
     pub last_hub_connect_attempt: i64,
+    /// when the TCP link of this hub dial came up (the handshake limits count
+    /// from here, not from the lookup); 0 = none yet
+    pub hub_link_up_at: i64,
     /// s after last_hub_connect_attempt before the next dial.
     pub hub_retry_delay: i64,
     /// Bit i: hubs[i] dialed this round.
@@ -1258,6 +1307,12 @@ pub struct BotState {
     pub upgrade_target: String,
     pub upgrade_variant: String,
     pub upgrade_prepared: i64,
+    /// The last sign of life of that run (PREPARE, or a STAGE of the run) and
+    /// the hub link (`link_ord`) it came over.  COMMIT is stale when the
+    /// PREPARE is older than UPGRADE_PREPARE_MAX, or when the link changed and
+    /// nothing renewed it for UPGRADE_PREPARE_TTL.
+    pub upgrade_alive: i64,
+    pub upgrade_link: u64,
     /// 2.5.7 (review UT-4): the COMMIT of this id came with no staged build,
     /// so the stage thread is getting one ready; stage_tick commits once it
     /// is staged, or answers the hub when it fails.  The event loop never
@@ -1307,6 +1362,8 @@ pub struct BotState {
     pub enf_recent: Vec<EnfRecent>,
     pub enf_recent_idx: usize,
     pub enf_last_minute: i64,
+    /// Minute sweeps run: the idle-clock clean-up is every 60th.
+    pub enf_minutes: u32,
     /// botflood.rs: ignore table, quiet mode, host and per-user windows.
     pub flood: BotFlood,
 }
@@ -1319,6 +1376,175 @@ pub struct UpgradeReport {
     pub ops: Vec<String>,
     /// When the restarted build first had a hub to report to.
     pub since: i64,
+}
+
+/// A stamp that moves with a stepped wall clock: 0 ("never") stays 0.
+fn shift_future(t: &mut i64, d: i64) {
+    if *t > 0 {
+        *t = (*t + d).max(1);
+    }
+}
+
+/// The same for something that happened: never later than `now`.
+fn shift_past(t: &mut i64, d: i64, now: i64) {
+    shift_future(t, d);
+    if *t > now {
+        *t = now;
+    }
+}
+
+/// Steps under this many seconds are the clock's rounding, not a step.
+const CLOCK_STEP_MIN_S: i64 = 3;
+
+impl BotState {
+    /// C bot_clock_rebase: once per loop turn, right after the poll.  Every wait
+    /// and age is "now() - a stamp": after the wall clock is set back that stays
+    /// negative until real time catches up (redial, ping / pong, IRC watchdog,
+    /// save and holds all stall); set forward they all expire at once.  The wall
+    /// clock is compared with the monotonic one and, on a step of
+    /// CLOCK_STEP_MIN_S or more, every interval stamp is moved by it.  The base
+    /// only moves on a step, so small steps add up until they count.
+    pub fn clock_rebase(&mut self) {
+        use std::sync::Mutex;
+        static BASE: Mutex<Option<(i64, i64)>> = Mutex::new(None);
+        let t = now();
+        let m = crate::sendq::mono_ms();
+        let mut b = BASE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((bw, bm)) = *b else {
+            *b = Some((t, m));
+            return;
+        };
+        let d = (t - bw) - (m - bm) / 1000;
+        if d > -CLOCK_STEP_MIN_S && d < CLOCK_STEP_MIN_S {
+            return;
+        }
+        *b = Some((t, m));
+        drop(b);
+        self.shift_stamps(d, t);
+        logm!(
+            self,
+            L_INFO,
+            "[CLOCK] The system clock was set {} by {} s; timers and ages are kept\n",
+            if d < 0 { "back" } else { "forward" },
+            d.abs()
+        );
+    }
+
+    /// The one list of stamps moved by a clock step (C bot.c bot_clock_rebase).
+    /// Deliberately NOT moved: values that are wall-clock by meaning or go to
+    /// other nodes or to disk -- every LWW / config stamp (timestamp, ts, l_ts,
+    /// cfg_ts, *_ts, opt_flags_ts, net_id_ts, pool_net_ts, current_nick_ts,
+    /// actual_hostname_ts), ban `expires`, last_seen / last_used / act_pending
+    /// (activity reports), bot_start_time, the B2 replay cache (compared with
+    /// the sender's wall clock), upgrade ids, and anything on the monotonic
+    /// clock (floods, sendq, set_ms, the dial total).
+    pub fn shift_stamps(&mut self, d: i64, now: i64) {
+        // hub link and dial
+        shift_past(&mut self.last_hub_activity, d, now);
+        shift_past(&mut self.last_hub_ping_time, d, now);
+        shift_past(&mut self.hub_connect_time, d, now);
+        shift_past(&mut self.hub_link_up_at, d, now);
+        shift_past(&mut self.rekey_sent_at, d, now);
+        shift_past(&mut self.cfg_pull_at, d, now);
+        shift_past(&mut self.last_presence_sent, d, now);
+        shift_past(&mut self.bot_tree_ts, d, now);
+        shift_past(&mut self.net_refused_logged, d, now);
+        shift_future(&mut self.last_hub_connect_attempt, d); // also set ahead as a hold
+        for t in self.hub_net_refused.iter_mut() {
+            shift_future(t, d);
+        }
+        shift_past(&mut self.upgrade_prepared, d, now);
+        shift_past(&mut self.upgrade_alive, d, now);
+        if let Some(r) = self.upgrade_report.as_mut() {
+            shift_past(&mut r.since, d, now);
+        }
+        shift_past(&mut self.last_hub_pong_sent, d, now);
+        if let Some(h) = self.hub_dial.as_mut() {
+            shift_past(&mut h.started, d, now);
+        }
+        // IRC link, nick, join gate, pool
+        shift_past(&mut self.last_irc_attempt, d, now);
+        shift_past(&mut self.connection_time, d, now);
+        shift_past(&mut self.last_pong_time, d, now);
+        shift_past(&mut self.nick_release_time, d, now);
+        shift_past(&mut self.last_nick_attempt, d, now);
+        shift_past(&mut self.overlong_since, d, now);
+        shift_past(&mut self.join_gate_since, d, now);
+        shift_past(&mut self.join_gate_mask_at, d, now);
+        shift_past(&mut self.join_gate_confirm_at, d, now);
+        shift_past(&mut self.chan_state_sent_at, d, now);
+        shift_future(&mut self.pool_dial_at, d);
+        shift_future(&mut self.net_check_deadline, d);
+        shift_future(&mut self.netproof_deadline, d);
+        shift_past(&mut self.pool_idle_warned, d, now);
+        shift_past(&mut self.last_op_request_sent, d, now);
+        shift_future(&mut self.op_request_next_slot, d);
+        shift_past(&mut self.last_chan_request_sent, d, now);
+        shift_past(&mut self.last_auth_reply_any, d, now);
+        shift_past(&mut self.last_config_write, d, now);
+        shift_past(&mut self.enf_last_minute, d, now);
+        shift_past(&mut self.flood.rep_window, d, now);
+        shift_past(&mut self.flood.replay_at, d, now);
+        for b in self.server_blocks.iter_mut() {
+            shift_future(&mut b.until, d);
+            shift_past(&mut b.last_fail, d, now);
+            shift_past(&mut b.last_dial, d, now);
+        }
+        for p in self.netprobe_pend.iter_mut() {
+            shift_future(&mut p.2, d);
+        }
+        if let Some(i) = self.irc_dial.as_mut() {
+            shift_past(&mut i.started, d, now);
+        }
+        // channels
+        for c in self.chans.iter_mut() {
+            shift_past(&mut c.last_who_request, d, now);
+            shift_past(&mut c.last_join_attempt, d, now);
+            shift_past(&mut c.last_op_request_time, d, now);
+            for t in c.last_access_request.iter_mut() {
+                shift_past(t, d, now);
+            }
+            for t in c.own_sent.iter_mut() {
+                shift_past(t, d, now);
+            }
+            shift_past(&mut c.enf_last_limit, d, now);
+            shift_past(&mut c.enf_last_cycle, d, now);
+        }
+        for t in self.ban_track.iter_mut() {
+            shift_past(&mut t.last_match, d, now);
+            shift_past(&mut t.set_at, d, now);
+            shift_past(&mut t.checked_at, d, now);
+        }
+        for p in self.user_chan_pending.iter_mut() {
+            shift_past(&mut p.sent, d, now);
+        }
+        for j in self.unban_jobs.iter_mut() {
+            shift_past(&mut j.started, d, now);
+        }
+        for u in self.user_records.iter_mut() {
+            shift_past(&mut u.last_auth_reply, d, now);
+        }
+        for o in self.offences.iter_mut() {
+            shift_past(&mut o.when, d, now);
+        }
+        crate::updater::clock_shift(d, now); // cron, tidy and stage timers
+        for k in self.invite_checks.iter_mut() {
+            shift_past(&mut k.sent, d, now);
+        }
+        for e in self.chan_event.seen.iter_mut() {
+            shift_past(&mut e.when, d, now);
+        }
+        for t in self.chan_event.window.iter_mut() {
+            shift_past(t, d, now);
+        }
+        for s in self.dcc.iter_mut() {
+            shift_past(&mut s.phase_since, d, now);
+            shift_past(&mut s.last_active, d, now);
+        }
+        for q in self.activity_queries.iter_mut() {
+            shift_future(&mut q.deadline, d);
+        }
+    }
 }
 
 impl BotState {
@@ -1340,6 +1566,9 @@ impl BotState {
             dial_uuid: Vec::new(),
             local_servers: Vec::new(),
             pool: Vec::new(),
+            pool_tls: Vec::new(),
+            local_tls: Vec::new(),
+            tls_last: TlsLast::default(),
             pool_net: Default::default(),
             pool_net_ts: 0,
             pool_known: false,
@@ -1408,7 +1637,7 @@ impl BotState {
             hub_dial: None,
             log: Logger::new(DEFAULT_LOG_LEVEL),
             chans: Vec::new(),
-            startup_password: Locked::new(),
+            startup_password: Locked::new_isolated(),
             trusted_bots: Vec::new(),
             last_auth_reply_any: 0,
             admin_delta_pending: false,
@@ -1472,6 +1701,7 @@ impl BotState {
             hub_auth_closed: false,
             hub_link_rx_ctr: 0,
             last_hub_connect_attempt: 0,
+            hub_link_up_at: 0,
             hub_retry_delay: 0,
             hub_tried: 0,
             hub_dial_idx: None,
@@ -1500,6 +1730,8 @@ impl BotState {
             upgrade_target: String::new(),
             upgrade_variant: String::new(),
             upgrade_prepared: 0,
+            upgrade_alive: 0,
+            upgrade_link: 0,
             upgrade_commit_wait: String::new(),
             upgrade_installed_id: String::new(),
             upgrade_report: None,
@@ -1523,6 +1755,7 @@ impl BotState {
             enf_recent: vec![EnfRecent::default(); ENF_RECENT],
             enf_recent_idx: 0,
             enf_last_minute: 0,
+            enf_minutes: 0,
             flood: BotFlood::default(),
         }
     }
@@ -1553,14 +1786,14 @@ impl BotState {
     }
 
     /// bot_set_startup_pass().
-    pub fn set_startup_pass(&mut self, pass: &str) {
-        self.startup_password.set_str(pass);
+    pub fn set_startup_pass(&mut self, pass: &[u8]) {
+        self.startup_password.set_bytes(pass);
     }
 
     /// The kept password read in place: the only plaintext copy after
     /// startup (2.5.6, C passes `state->startup_password` directly).
-    pub fn startup_pass(&self) -> &str {
-        self.startup_password.as_str()
+    pub fn startup_pass(&self) -> &[u8] {
+        self.startup_password.as_bytes()
     }
 }
 
@@ -1709,5 +1942,52 @@ mod tests {
         assert!(lww_accepts_tail(6, true, "a", 5, true, "z"));
         assert!(opt_accepts(5, "h", 5, ""));
         assert!(!opt_accepts(5, "", 5, "h"));
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    /// BA-1 (fix1224b_bot_clock_probe): a wall clock set back or forward keeps
+    /// every age and remaining wait, 0 stays 0, nothing ends later than now
+    #[test]
+    fn clock_step_keeps_ages_and_waits() {
+        for d in [-3600i64, 7200] {
+            let mut s = BotState::for_test();
+            let t = now() + d; // the clock after the step
+            let before = now();
+            s.last_hub_activity = before - 10;
+            s.last_pong_time = before - 7;
+            s.last_hub_connect_attempt = before - 20;
+            s.net_check_deadline = before + 30;
+            s.hub_net_refused[0] = before + 3600;
+            s.server_blocks.push(Default::default());
+            s.server_blocks[0].until = before + 300;
+            s.server_blocks[0].last_fail = before - 40;
+            let c = crate::channel::add(&mut s, "#c").unwrap();
+            s.chans[c].last_join_attempt = before - 15;
+            s.unban_jobs[0].started = before - 25;
+            s.user_records.push(UserRecord {
+                last_auth_reply: before - 6,
+                ..Default::default()
+            });
+            s.offences[0].when = before - 9;
+            s.shift_stamps(d, t);
+            assert_eq!(t - s.unban_jobs[0].started, 25);
+            assert_eq!(t - s.user_records[0].last_auth_reply, 6);
+            assert_eq!(t - s.offences[0].when, 9);
+            assert_eq!(t - s.last_hub_activity, 10);
+            assert_eq!(t - s.last_pong_time, 7);
+            assert_eq!(t - s.last_hub_connect_attempt, 20);
+            assert_eq!(s.net_check_deadline - t, 30);
+            assert_eq!(s.hub_net_refused[0] - t, 3600);
+            assert_eq!(s.server_blocks[0].until - t, 300);
+            assert_eq!(t - s.server_blocks[0].last_fail, 40);
+            assert_eq!(t - s.chans[c].last_join_attempt, 15);
+            assert_eq!(s.last_hub_ping_time, 0, "0 = never stays 0");
+            assert_eq!(s.chans[c].last_who_request, 0);
+            assert!(s.last_hub_activity <= t && s.connection_time <= t);
+        }
     }
 }

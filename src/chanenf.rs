@@ -210,6 +210,18 @@ pub fn roster_set(
     true
 }
 
+/// An active, unexpired record for this channel or `*` has this mask.  A record
+/// that ran out or was deleted must not lift a ban another record still lists:
+/// step (b) would set it again.
+fn ban_listed(state: &BotState, chan: &str, mask: &str, t: i64) -> bool {
+    state.cfg_bans.iter().any(|b| {
+        b.active
+            && !(b.expires > 0 && b.expires <= t)
+            && irc_eq(&b.mask, mask)
+            && (b.chan == "*" || irc_eq(&b.chan, chan))
+    })
+}
+
 fn live_has_ban(c: &Chan, mask: &str) -> bool {
     c.bans.iter().any(|b| irc_eq(&b.mask, mask))
 }
@@ -1886,6 +1898,7 @@ fn ban_sweep(state: &mut BotState, ci: usize, t: i64) {
         .filter(|b| !(b.active && !(b.expires > 0 && b.expires <= t)))
         .filter(|b| b.chan == "*" || irc_eq(&b.chan, &name))
         .filter(|b| live_has_ban(&state.chans[ci], &b.mask))
+        .filter(|b| !ban_listed(state, &name, &b.mask, t))
         .map(|b| (b.mask.clone(), b.active))
         .collect();
     for (mask, active) in lifts {
@@ -1949,15 +1962,21 @@ fn banidle_sweep(state: &mut BotState, ci: usize, t: i64) {
         return;
     }
     let name = state.chans[ci].name.clone();
-    let masks: Vec<String> = chancfg::bans_for(state, &name, MAX_BANS_PER_CHAN + MAX_GLOBAL_BANS)
-        .into_iter()
-        .filter(|r| safe_mask(&r.mask, BAN_MASK_MAX) && !r.flags.contains('s'))
-        .map(|r| r.mask.clone())
-        .collect();
-    for m in masks {
-        if !live_has_ban(&state.chans[ci], &m) {
+    let recs: Vec<(String, bool)> =
+        chancfg::bans_for(state, &name, MAX_BANS_PER_CHAN + MAX_GLOBAL_BANS)
+            .into_iter()
+            .filter(|r| safe_mask(&r.mask, BAN_MASK_MAX))
+            .map(|r| (r.mask.clone(), r.flags.contains('s')))
+            .collect();
+    for (m, sticky) in &recs {
+        // a sticky record of the same mask would set it again
+        if *sticky
+            || !live_has_ban(&state.chans[ci], m)
+            || recs.iter().any(|(rm, rs)| *rs && irc_eq(rm, m))
+        {
             continue;
         }
+        let m = m.clone();
         let ti = track_get(state, &name, &m, t);
         let tr = &state.ban_track[ti];
         if tr.checked_at != 0 && t - tr.checked_at < 60 && !tr.overlap_ok {
@@ -2065,11 +2084,21 @@ fn minute_sweep(state: &mut BotState, t: i64) {
             banidle_sweep(state, ci, t);
         }
     }
-    // idle clocks of bans that are gone from every list
+    // idle clocks of bans that are gone from every list: one a record still lists
+    // is kept (a banidle over a day would never run out).  Every 60th sweep
+    // only: the check scans every ban per old clock, and a clock is over a day old.
+    state.enf_minutes = state.enf_minutes.wrapping_add(1);
+    if !state.enf_minutes.is_multiple_of(60) {
+        return;
+    }
     let mut i = 0;
     while i < state.ban_track.len() {
         let tr = &state.ban_track[i];
-        if tr.chan.is_empty() || (t - tr.last_match > 86400 && t - tr.set_at > 86400) {
+        if tr.chan.is_empty()
+            || (t - tr.last_match > 86400
+                && t - tr.set_at > 86400
+                && !ban_listed(state, &tr.chan, &tr.mask, t))
+        {
             state.ban_track.swap_remove(i); // compact
         } else {
             i += 1;
@@ -2124,6 +2153,25 @@ fn tick_inner(state: &mut BotState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F5: the idle-clock clean-up of `minute_sweep` runs on every 60th sweep only.
+    #[test]
+    fn idle_clock_cleanup_is_every_60th_minute_sweep() {
+        let poll = mio::Poll::new().unwrap();
+        let mut st = BotState::new(poll.registry().try_clone().unwrap());
+        let now = 1_800_000_000;
+        for i in 0..5 {
+            let k = track_get(&mut st, "#c", &format!("*!*@old{i}.example.net"), now);
+            st.ban_track[k].last_match = now - 3 * 86400;
+            st.ban_track[k].set_at = now - 3 * 86400;
+        }
+        for _ in 1..60 {
+            minute_sweep(&mut st, now);
+            assert_eq!(st.ban_track.len(), 5);
+        }
+        minute_sweep(&mut st, now);
+        assert!(st.ban_track.is_empty());
+    }
 
     /// The deal order of `ids` in `chan` as C's chanenf_deal_rank sorts it.
     fn order(chan: &str, ids: &[&str]) -> Vec<(u64, String)> {
@@ -2520,5 +2568,105 @@ mod tests {
         let t1 = std::time::Instant::now();
         ban_sweep(&mut st, 0, t);
         println!("ban_sweep: cold {cold:?}, warm {:?}", t1.elapsed());
+    }
+
+    // --- 2026-12-24 chan fix pass (BC-1, BC-2, BC-5) ---
+
+    fn cfg_ban(
+        chan: &str,
+        mask: &str,
+        expires: i64,
+        active: bool,
+        flags: &str,
+    ) -> crate::state::CfgBan {
+        crate::state::CfgBan {
+            chan: chan.into(),
+            mask: mask.into(),
+            setter: "hub".into(),
+            ts: now() - 100,
+            active,
+            expires,
+            flags: flags.into(),
+            ..crate::state::CfgBan::default()
+        }
+    }
+
+    fn queued_with(st: &BotState, needle: &str) -> usize {
+        st.sendq.q[SENDQ_LANE_PROT]
+            .iter()
+            .filter(|l| String::from_utf8_lossy(l).contains(needle))
+            .count()
+    }
+
+    #[test]
+    fn bc1_an_ended_record_keeps_a_ban_another_one_lists() {
+        let m = "*!*@bad.example.net";
+        let t = now();
+        let mut st = chan_state(&members());
+        st.cfg_bans.push(cfg_ban("*", m, 0, true, ""));
+        st.cfg_bans.push(cfg_ban("#c", m, t - 5, true, ""));
+        add_live_ban(&mut st, m);
+        ban_sweep(&mut st, 0, t);
+        assert_eq!(queued_with(&st, " -b "), 0);
+        // the `*` record gone as well: now the ban comes off
+        st.cfg_bans[0].active = false;
+        ban_sweep(&mut st, 0, t);
+        assert_eq!(queued_with(&st, " -b "), 1);
+        // banidle: a sticky record of the same mask keeps the ban
+        let mut st = chan_state(&members());
+        set_cset(&mut st.chans[0], CsetId::DynamicBans, 1);
+        set_cset(&mut st.chans[0], CsetId::BanIdle, 1);
+        st.cfg_bans.push(cfg_ban("*", m, 0, true, "s"));
+        st.cfg_bans.push(cfg_ban("#c", m, 0, true, ""));
+        add_live_ban(&mut st, m);
+        banidle_sweep(&mut st, 0, t);
+        banidle_sweep(&mut st, 0, t + 3600);
+        assert_eq!(queued_with(&st, " -b "), 0);
+    }
+
+    #[test]
+    fn bc2_banidle_up_to_seven_days_lifts() {
+        for mins in [60, 1440, 2880, 10080] {
+            let mut st = chan_state(&members());
+            set_cset(&mut st.chans[0], CsetId::DynamicBans, 1);
+            set_cset(&mut st.chans[0], CsetId::BanIdle, mins);
+            st.cfg_bans
+                .push(cfg_ban("#c", "*!*@bad.example.net", 0, true, ""));
+            add_live_ban(&mut st, "*!*@bad.example.net");
+            let t = now();
+            let mut lifted = false;
+            for h in (0..=8 * 24).step_by(6) {
+                minute_sweep(&mut st, t + h * 3600);
+                lifted |= queued_with(&st, " -b ") > 0;
+            }
+            assert!(lifted, "banidle {mins}");
+        }
+    }
+
+    #[test]
+    fn bc5_dropped_a_full_list_still_gets_the_automatic_ban() {
+        let mut st = chan_state(&members());
+        st.bot_uuid = "11111111-1111-4111-8111-111111111111".into();
+        set_cset(&mut st.chans[0], CsetId::BanTime, 120);
+        for i in 0..MAX_BANS_PER_CHAN {
+            st.cfg_bans
+                .push(cfg_ban("#c", &format!("*!*@h{i}.other.org"), 0, true, ""));
+        }
+        exec_ban_nuh(&mut st, 0, "evil!e@bad.example.net", "join flood");
+        assert_eq!(queued_with(&st, " +b "), 1);
+    }
+
+    #[test]
+    fn r6_a_listed_ban_keeps_its_idle_clock_past_a_day() {
+        let m = "*!*@bad.example.net";
+        let mut st = chan_state(&members());
+        let t = now();
+        track_get(&mut st, "#c", m, t);
+        track_get(&mut st, "#c", "*!*@gone.example.net", t);
+        st.cfg_bans.push(cfg_ban("#c", m, 0, true, ""));
+        st.enf_minutes = 59; // the clean-up is every 60th sweep: this is the 60th
+        minute_sweep(&mut st, t + 3 * 86400);
+        assert_eq!(st.ban_track.len(), 1);
+        assert_eq!(st.ban_track[0].mask, m);
     }
 }

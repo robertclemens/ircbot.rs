@@ -227,6 +227,9 @@ fn agent(quick: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent("ircbot-updater/1.0")
         .https_only(true)
+        // 2.5.7: the one CA rule (the host's list, never one of our own); no
+        // usable list fails the fetch, verification is never off
+        .tls_config(crate::ca_certs::ureq_tls())
         .timeout_connect(Some(std::time::Duration::from_secs(connect)))
         .timeout_global(Some(std::time::Duration::from_secs(global)))
         .build()
@@ -598,7 +601,7 @@ pub fn check_for_updates(state: &mut BotState, nick: &str) {
         found += 1;
         let failed: Vec<&str> = deps
             .split(',')
-            .filter(|d| !d.is_empty() && !check_dependency(d))
+            .filter(|d| !d.is_empty() && !eq_ic(d, "none") && !check_dependency(d))
             .collect();
         let status = if failed.is_empty() {
             "[OK]".to_string()
@@ -706,6 +709,9 @@ pub fn perform_upgrade(state: &mut BotState, nick: &str, version: &str) {
 pub fn standalone_tick(state: &mut BotState) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     use std::sync::atomic::Ordering::Relaxed;
+    if CONFIRM_RETRY.load(Relaxed) {
+        failback_confirm();
+    }
     if DONE.load(Relaxed) || !state.hubs.is_empty() || state.status & crate::state::S_AUTHED == 0 {
         return;
     }
@@ -1156,14 +1162,24 @@ take_lock() {
     if [ -n "$h" ] && kill -0 "$h" 2>/dev/null; then
       i=$((i + 1)); [ "$i" -ge "$2" ] && return 1
       sleep 1
-    elif ( set -C; echo $$ >"$1.take" ) 2>/dev/null; then
-      # Only the holder of $1.take clears a stale $1, and only while it still
-      # names the dead holder it saw: two waiters can never both take over.
+    elif { rm -f "$1.tk$$"; ( set -C; echo $$ >"$1.tk$$" ) 2>/dev/null; } &&
+         [ -s "$1.tk$$" ] && ln "$1.tk$$" "$1.take" 2>/dev/null; then
+      # $1.take is only ever linked in with its pid already written, so it is
+      # never empty (a full disk fails the write, and no name appears).  Only its
+      # holder clears a stale $1, and only while it still names the dead holder it
+      # saw: two waiters can never both take over.
+      rm -f "$1.tk$$"
       [ "$(cat "$1" 2>/dev/null)" = "$h" ] && rm -f "$1"
       rm -f "$1.take"
     else
+      rm -f "$1.tk$$"
       t=$(cat "$1.take" 2>/dev/null)
-      [ -n "$t" ] && ! kill -0 "$t" 2>/dev/null && rm -f "$1.take"
+      # An empty .take can only be an older script's, left by a failed write: look
+      # once more, then remove it.
+      if [ -z "$t" ] && [ -e "$1.take" ]; then
+        sleep 1; t=$(cat "$1.take" 2>/dev/null)
+        [ -z "$t" ] && rm -f "$1.take"
+      elif [ -n "$t" ] && ! kill -0 "$t" 2>/dev/null; then rm -f "$1.take"; fi
       i=$((i + 1)); [ "$i" -ge "$2" ] && return 1
       sleep 1
     fi
@@ -1202,8 +1218,14 @@ cron_read() { # file
 }
 cron_sweep() { # in out
   sed -nE 's/.*# (ircbot|irchub):(production|failback):(\/[^:]*):$/\3/p' "$1" |
-    while read -r dd; do [ -d "$dd" ] || printf ':%s:\n' "$dd"; done >"$2.dead"
-  if [ -s "$2.dead" ]; then grep -vF -f "$2.dead" "$1" >"$2"; else cp "$1" "$2"; fi
+    while IFS= read -r dd; do [ -d "$dd" ] || printf ':%s:\n' "$dd"; done >"$2.dead" || return 1
+  if [ -s "$2.dead" ]; then
+    grep -vF -f "$2.dead" "$1" >"$2"
+    gst=$?
+    [ "$gst" -le 1 ] || return "$gst"
+  else
+    cp "$1" "$2" || return 1
+  fi
 }
 cron_edit() { # add|remove|orphan tag line
   command -v crontab >/dev/null 2>&1 || return 3
@@ -1218,16 +1240,32 @@ cron_edit() { # add|remove|orphan tag line
   while [ "$n" -lt 3 ]; do
     n=$((n + 1))
     cron_read "$T.cur" || break
-    if [ "$1" = remove ] && ! grep -qF "$2" "$T.cur"; then rc=0; break; fi
+    if [ "$1" = remove ]; then
+      grep -qF "$2" "$T.cur"
+      gst=$?
+      [ "$gst" -eq 1 ] && { rc=0; break; }
+      [ "$gst" -eq 0 ] || { sleep 1; continue; }
+    fi
     if [ "$1" = add ] && grep -qxF "$3" "$T.cur"; then rc=0; break; fi
-    cron_sweep "$T.cur" "$T.swept"
+    cron_sweep "$T.cur" "$T.swept" || { sleep 1; continue; }
     grep -vF "$2" "$T.swept" >"$T.rest"
-    cp "$T.rest" "$T.new"
-    [ "$1" = add ] && printf '%s\n' "$3" >>"$T.new"
+    gst=$?
+    [ "$gst" -le 1 ] || { sleep 1; continue; }
+    cp "$T.rest" "$T.new" || { sleep 1; continue; }
+    if [ "$1" = add ]; then
+      printf '%s\n' "$3" >>"$T.new" || { sleep 1; continue; }
+    fi
     crontab "$T.new" >/dev/null 2>&1 || { sleep 1; continue; }
-    crontab -l >"$T.chk" 2>/dev/null
-    grep -vF "$2" "$T.chk" | grep -v '^# \(DO NOT EDIT\|(\)' >"$T.a"
+    crontab -l >"$T.chk" 2>/dev/null || { sleep 1; continue; }
+    grep -vF "$2" "$T.chk" >"$T.filt"
+    gst=$?
+    [ "$gst" -le 1 ] || { sleep 1; continue; }
+    grep -v '^# \(DO NOT EDIT\|(\)' "$T.filt" >"$T.a"
+    gst=$?
+    [ "$gst" -le 1 ] || { sleep 1; continue; }
     grep -v '^# \(DO NOT EDIT\|(\)' "$T.rest" >"$T.b"
+    gst=$?
+    [ "$gst" -le 1 ] || { sleep 1; continue; }
     if cmp -s "$T.a" "$T.b"; then
       if [ "$1" = add ]; then grep -qF "$2" "$T.chk" && { rc=0; break; }
       else grep -qF "$2" "$T.chk" || { rc=0; break; }; fi
@@ -1298,9 +1336,16 @@ finish() {
   exit 1
 }
 
+# CL-25: a saved pid is the installer's only while its command line says so.
+ours() { # pid
+  [ -n "$SCRIPT" ] && [ -r "/proc/$1/cmdline" ] || return 1
+  case "$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" in *"$SCRIPT"*) return 0 ;; esac
+  return 1
+}
+
 restore() { # reason
   read_state
-  [ -n "$spid" ] && [ "$spid" != "$PPID" ] && [ "$spid" != "$$" ] && kill "$spid" 2>/dev/null
+  [ -n "$spid" ] && [ "$spid" != "$PPID" ] && [ "$spid" != "$$" ] && ours "$spid" && kill "$spid" 2>/dev/null
   if alive; then
     p=$(pid_now); kill "$p" 2>/dev/null
     i=0
@@ -1318,9 +1363,12 @@ restore() { # reason
     set_state failback-gave-up "" "$1; could not restore the previous build"
     return
   fi
-  [ -f "$CFG.prev" ] && cp -f "$CFG.prev" "$CFG"
+  cn=""
+  if [ -s "$CFG.prev" ]; then
+    chmod 600 "$CFG.prev" && mv -f "$CFG.prev" "$CFG" || cn="; could not restore the previous config"
+  fi
   rm -f "$PIDF"
-  set_state restored "" "$1"
+  set_state restored "" "$1$cn"
   start_exe
 }
 
@@ -1367,7 +1415,7 @@ case "${1:-tick}" in
     cron_edit add "$FAILTAG" "$(fail_line)"; exit $? ;;
   phase) take_lock "$LOCK" 20 && set_state "$2" "$3" "" ;;
   restore) take_lock "$LOCK" 20 && restore "$2" ;;
-  done) take_lock "$LOCK" 20; finish ;;
+  done) take_lock "$LOCK" 20 || exit 5; finish ;;
   # A loop names its upgrade: a loop that outlived it stops here, touching nothing.
   tick) [ -n "${2:-}" ] && [ "$2" != "$ID" ] && exit 1
     take_lock "$LOCK" 2 || exit 0; tick ;;
@@ -1426,18 +1474,96 @@ fn failback_run(arg: &str) -> i32 {
 }
 
 /// Takes the upgrade back out of cron and off the disk.
-fn failback_clear() {
+/// False when the script stays busy twice (exit 5): a tick holds its lock inside finish()
+/// and would delete what a new upgrade lays down (DL-27, as the Rust hub).
+fn failback_clear_checked() -> bool {
     if std::path::Path::new(FAILBACK_FILE).exists() {
-        let _ = failback_run("done");
+        let mut rc = failback_run("done");
+        if rc == 5 {
+            rc = failback_run("done");
+        }
+        if rc == 5 {
+            return false;
+        }
     }
+    failback_state_remove();
+    true
+}
+
+fn failback_state_remove() {
     let _ = std::fs::remove_file(FAILBACK_STATE);
     let _ = std::fs::remove_file(FAILBACK_CONFIRM);
 }
 
+fn failback_clear() {
+    if !failback_clear_checked() {
+        failback_state_remove();
+    }
+}
+
+/// CL-26: an in-process rollback must not take its own safety net away before the
+/// old build is running.  The script is left in place with the state set to
+/// "restored": its tick starts the old build if the exec that follows fails or the
+/// build exits at once, and cleans up once it is alive.  No script, or a state
+/// that cannot be rewritten: the plain clear, as before.
+fn failback_mark_restored(why: &str) {
+    let text = if std::path::Path::new(FAILBACK_FILE).exists() {
+        std::fs::read_to_string(FAILBACK_STATE).ok()
+    } else {
+        None
+    };
+    let first = text.as_deref().and_then(|t| t.lines().next());
+    let Some((id, rest)) = first
+        .and_then(|l| l.split_once('|'))
+        .filter(|(id, _)| !id.is_empty())
+    else {
+        failback_clear();
+        return;
+    };
+    if rest.starts_with("restored|") || rest.starts_with("failback-gave-up|") {
+        return; // the script is already on it
+    }
+    let note: String = why
+        .chars()
+        .filter(|c| !matches!(c, '|' | '\r' | '\n'))
+        .take(160)
+        .collect();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let tmp = format!("{FAILBACK_STATE}.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let wrote = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(format!("{id}|restored|{now}||{note}\n").as_bytes()))
+        .is_ok();
+    if wrote && std::fs::rename(&tmp, FAILBACK_STATE).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    failback_clear();
+}
+
+/// CL-24: set when the confirm could not be written; tried again until the
+/// state moves on, or a good build is rolled back.
+static CONFIRM_RETRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The new build is up and has proved it can do its job.
 pub fn failback_confirm() {
-    let Ok(line) = std::fs::read_to_string(FAILBACK_STATE) else {
-        return;
+    CONFIRM_RETRY.store(false, std::sync::atomic::Ordering::Relaxed);
+    let line = match std::fs::read_to_string(FAILBACK_STATE) {
+        Ok(line) => line,
+        Err(e) => {
+            // a state that could not be read is tried again; none at all is not
+            if e.kind() != std::io::ErrorKind::NotFound {
+                CONFIRM_RETRY.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return;
+        }
     };
     let Some((id, rest)) = line.split_once('|') else {
         return;
@@ -1446,8 +1572,10 @@ pub fn failback_confirm() {
         return;
     }
     let tmp = format!("{FAILBACK_CONFIRM}.tmp");
-    if std::fs::write(&tmp, format!("{id}\n")).is_ok() {
-        let _ = std::fs::rename(&tmp, FAILBACK_CONFIRM);
+    if std::fs::write(&tmp, format!("{id}\n")).is_err()
+        || std::fs::rename(&tmp, FAILBACK_CONFIRM).is_err()
+    {
+        CONFIRM_RETRY.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1498,10 +1626,8 @@ static CRON: std::sync::Mutex<CronState> = std::sync::Mutex::new(CronState {
 });
 
 fn cron_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    // time(NULL): the clock-step test hook is in cstr::now
+    u64::try_from(crate::cstr::now()).unwrap_or(0)
 }
 
 /// Reaped after the tick killed it for CRON_HELPER_TIMEOUT (UT-6).
@@ -1621,6 +1747,7 @@ pub fn cron_tick(exe: &str) -> bool {
         if let Some(why) = fail {
             // C: snprintf into g_cron_status[CRON_STATUS_MAX + 1]
             c.status = crate::cstr::trunc_string(&format!("failed:{why}"), CRON_STATUS_MAX + 1);
+            c.ours = false; // a failed check is not "ours": no later line may overwrite it
             c.next = now + CRON_CHECK_SECS;
         } else {
             let arg = match c.wanted {
@@ -1641,6 +1768,7 @@ pub fn cron_tick(exe: &str) -> bool {
             } else {
                 let _ = std::fs::remove_file(CRON_HELPER);
                 c.status = "failed:cannot start the helper".to_string();
+                c.ours = false;
             }
             // Set before it finishes: an order that arrives meanwhile clears this,
             // and must not be overwritten when this child ends.
@@ -2270,20 +2398,30 @@ fn stage_one(id: u64, row: &ManifestRow) -> Result<(), (&'static str, String)> {
         )
     })?;
     stage_go_on(id)?;
+    // CL-04: on the disk before it counts as staged.
+    std::fs::File::open(&bin)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| ("dir", "could not sync the staged build".to_string()))?;
     std::fs::rename(&bin, format!("{dir}/new"))
         .map_err(|_| ("dir", "could not keep the staged build".to_string()))?;
+    let _ = crypto::fsync_parent(&format!("{dir}/new"));
     let _ = std::fs::remove_dir_all(&bdir);
     let _ = std::fs::remove_file(&archive);
     Ok(())
 }
 
-/// A hub's STAGE.  Starting again for the same build is a no-op, so a repeat costs
-/// nothing.
+/// A hub's STAGE.  Starting again for the same run and version is a no-op, so a
+/// repeat costs nothing; a changed version restarts the stage.
+/// The same run and version, still working or ready with its files; a stage
+/// marked ready whose files are gone is restarted (2026-12-23).
+fn stage_start_is_noop(s: &StageState, id: &str, ver: &str) -> bool {
+    s.id == id && s.ver == ver && (s.running || stage_file_ready(s))
+}
+
 pub fn stage_start(id: &str, ver: &str, variant: &str) {
     if let Ok(g) = STAGE.lock()
         && let Some(s) = g.as_ref()
-        && s.id == id
-        && (s.running || s.ready)
+        && stage_start_is_noop(s, id, ver)
     {
         return;
     }
@@ -2352,8 +2490,8 @@ pub fn stage_clear() {
     }
 }
 
-/// The last report could not be sent (no hub link, or the driver's peer link is
-/// down): say the current state again on the next tick.
+/// The last report could not be sent (link unavailable or send rejected);
+/// say the current state again on the next tick.
 pub fn stage_unsaid() {
     if let Ok(mut g) = STAGE.lock()
         && let Some(s) = g.as_mut()
@@ -2462,14 +2600,62 @@ fn tidy_newest(exe: &str) -> (i64, String, String) {
     (t, prev_exe, prev_cfg)
 }
 
-/// Once a minute from the main loop.  True when it removed something.
+/// Removes one kept file: Ok(true) when it was removed, Ok(false) when it was
+/// not there.
+fn tidy_remove(path: &str) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+static TIDY_NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// bot_clock_rebase (state.rs): the updater's timers, moved by a wall-clock step
+/// (C `updater_clock_shift`).  Past stamps never end later than now; the cron
+/// `next` and the tidy `NEXT` are deadlines and keep their distance; 0 stays 0.
+pub fn clock_shift(d: i64, now: i64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let past = |t: &mut u64| {
+        if *t > 0 {
+            *t = (i64::try_from(*t).unwrap_or(i64::MAX).saturating_add(d)).clamp(1, now.max(1))
+                as u64;
+        }
+    };
+    let fut = |t: &mut u64| {
+        if *t > 0 {
+            *t = i64::try_from(*t)
+                .unwrap_or(i64::MAX)
+                .saturating_add(d)
+                .max(1) as u64;
+        }
+    };
+    {
+        let mut c = CRON.lock().unwrap_or_else(|e| e.into_inner());
+        past(&mut c.started);
+        past(&mut c.stat);
+        fut(&mut c.next);
+    }
+    if let Some(s) = STAGE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        past(&mut s.started);
+        past(&mut s.said);
+        past(&mut s.done);
+    }
+    let n = TIDY_NEXT.load(Relaxed);
+    if n > 0 {
+        TIDY_NEXT.store(n.saturating_add(d).max(1), Relaxed);
+    }
+}
+
+/// Once a minute from the main loop.  True when it removed a file or
+/// scheduled a stage removal.
 pub fn tidy_tick(state: &BotState, exe: &str) -> bool {
-    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     let now = crate::cstr::now();
-    if now < NEXT.load(std::sync::atomic::Ordering::Relaxed) {
+    if now < TIDY_NEXT.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    NEXT.store(now + 60, std::sync::atomic::Ordering::Relaxed);
+    TIDY_NEXT.store(now + 60, std::sync::atomic::Ordering::Relaxed);
     let staging = STAGE
         .lock()
         .ok()
@@ -2481,9 +2667,18 @@ pub fn tidy_tick(state: &BotState, exe: &str) -> bool {
     if t == 0 || now < t + UPGRADE_TIDY_SECS {
         return false;
     }
-    let had_exe = !exe.is_empty() && std::fs::remove_file(&prev_exe).is_ok();
-    let had_cfg = std::fs::remove_file(&prev_cfg).is_ok();
-    let had_failed = !exe.is_empty() && std::fs::remove_file(format!("{exe}.failed")).is_ok();
+    let mut errs = 0;
+    let mut rm = |p: &str| match tidy_remove(p) {
+        Ok(b) => b,
+        Err(e) => {
+            errs += 1;
+            logm!(state, L_INFO, "[UPGRADE] Could not remove {p}: {e}\n");
+            false
+        }
+    };
+    let had_exe = !exe.is_empty() && rm(&prev_exe);
+    let had_cfg = rm(&prev_cfg);
+    let had_failed = !exe.is_empty() && rm(&format!("{exe}.failed"));
     let mut stages = 0;
     if let Ok(rd) = std::fs::read_dir(".") {
         for e in rd.flatten() {
@@ -2495,10 +2690,17 @@ pub fn tidy_tick(state: &BotState, exe: &str) -> bool {
             }
         }
     }
+    if errs > 0 {
+        // A file that will not go: look again in an hour, not every minute.
+        TIDY_NEXT.store(now + 3600, std::sync::atomic::Ordering::Relaxed);
+    }
+    if !(had_exe || had_cfg || had_failed || stages > 0) {
+        return false;
+    }
     logm!(
         state,
         L_INFO,
-        "[UPGRADE] Removed what the last upgrade kept for rollback (previous build: {}, previous config: {}, failed build: {}, set-aside stages: {}) after {} days\n",
+        "[UPGRADE] Removed what the last upgrade kept for rollback (previous build: {}, previous config: {}, failed build: {}, set-aside stages scheduled: {}) after {} days\n",
         if had_exe { "yes" } else { "no" },
         if had_cfg { "yes" } else { "no" },
         if had_failed { "yes" } else { "no" },
@@ -2637,8 +2839,6 @@ for i in $(seq 1 30); do
   sleep 1
 done
 UPGRADE_DIR="./bot_build_tmp"
-rm -rf "$UPGRADE_DIR"
-mkdir "$UPGRADE_DIR" || exit 1
 rollback() {{
   echo "[UPGRADE] FAILED: $1 — restoring previous build"
   ./{FAILBACK_FILE} restore "$1"
@@ -2650,6 +2850,8 @@ rollback() {{
 ./{FAILBACK_FILE} phase installing $$
 FB_ID=$(cut -d'|' -f1 <"{FAILBACK_STATE}" 2>/dev/null)
 ( while ./{FAILBACK_FILE} tick "$FB_ID"; do sleep 10; done ) </dev/null >/dev/null 2>&1 &
+rm -rf "$UPGRADE_DIR"
+mkdir "$UPGRADE_DIR" || rollback "could not make the work directory"
 {tar}{build}
 mv -f "$NEW_BIN" "$EXE" || rollback "could not install new binary"
 chmod 700 "$EXE"
@@ -2929,7 +3131,7 @@ pub fn hub_rollback(state: &mut BotState, reason: &str) -> bool {
         );
     }
     let _ = std::fs::remove_file(UPGRADE_MARKER_FILE);
-    failback_clear();
+    failback_mark_restored(reason);
 
     ircf!(
         state,
@@ -3200,7 +3402,9 @@ pub fn hub_commit(
     // more before removing the state, the script and upgrade.sh: whatever this
     // upgrade had written by then would go with them (nightly 2026-11-06).
     // "done" waits on the lock a tick holds, so that tick is over when it returns.
-    failback_clear();
+    if !failback_clear_checked() {
+        return Err("previous failback cleanup incomplete".to_string());
+    }
 
     // Flush the live config, then snapshot the pair we may have to restore.
     // The config is copied (the running bot still needs it); the binary is
@@ -3322,11 +3526,191 @@ pub fn hub_commit(
     let _ = std::fs::remove_file(&archive);
     let _ = std::fs::remove_file(UPGRADE_MARKER_FILE);
     eprintln!("exec upgrade.sh failed: {err}");
+    // CL-03: the old build is still in place, so start it rather than leave the node down.
+    let _ = Command::new(&exe).exec();
     std::process::exit(1);
 }
 
 #[cfg(test)]
 mod tests {
+    /// fix1223_upg_bot_probe stage_gone: a ready stage whose `new` is gone is not
+    /// a no-op (it is restarted); with the file it is; a working one is
+    #[test]
+    fn stage_marked_ready_with_its_files_gone_is_restarted() {
+        let gen_id = STAGE_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        let s = StageState {
+            gen_id,
+            id: "r".into(),
+            ver: "9.9.9".into(),
+            ready: true,
+            ..Default::default()
+        };
+        assert!(!stage_start_is_noop(&s, "r", "9.9.9"), "files gone");
+        let d = stage_dir(gen_id);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = format!("{d}/new");
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(stage_start_is_noop(&s, "r", "9.9.9"), "files there");
+        assert!(
+            !stage_start_is_noop(&s, "r", "9.9.10"),
+            "changed version restarts"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir(STAGE_DIR);
+        let w = StageState { running: true, ..s };
+        assert!(
+            stage_start_is_noop(&w, "r", "9.9.9"),
+            "working: a repeat is a no-op"
+        );
+    }
+
+    /// M-26 / 2026-12-23 #6: the script text is the C bot's, byte for byte.  Reads
+    /// `../ircbot/utils.c` (the C tree beside this one); skipped when it is absent.
+    #[test]
+    fn failback_take_lock_and_cron_text_equal_the_c_bots() {
+        let Ok(c) =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../ircbot/utils.c"))
+        else {
+            eprintln!("skip: no C tree beside this one");
+            return;
+        };
+        if !c.contains(".tk$$") || !c.contains("gst=$?") {
+            eprintln!("skip: the C tree beside this one lacks the 2026-12-23 script text");
+            return;
+        }
+        let a = c.find("\"take_lock() {").expect("take_lock in utils.c");
+        let mut want = String::new();
+        for l in c[a..].lines() {
+            let Some(q) = l.trim().strip_prefix('"') else {
+                continue;
+            };
+            let q = q.trim_end_matches(',').trim_end_matches('"');
+            let mut it = q.chars();
+            let mut line = String::new();
+            while let Some(ch) = it.next() {
+                match (ch, it.clone().next()) {
+                    ('\\', Some('n')) => {
+                        it.next();
+                        line.push('\n');
+                    }
+                    ('\\', Some(x)) => {
+                        it.next();
+                        line.push(x);
+                    }
+                    _ => line.push(ch),
+                }
+            }
+            if line.starts_with("orphan_or_busy() {") {
+                break;
+            }
+            want += &line;
+        }
+        let a = FAILBACK_BODY.find("take_lock() {").unwrap();
+        let b = FAILBACK_BODY.find("orphan_or_busy() {").unwrap();
+        assert_eq!(want, FAILBACK_BODY[a..b]);
+    }
+
+    #[test]
+    fn cron_edit_with_a_failing_cp_installs_nothing() {
+        let a = FAILBACK_BODY.find("cron_read() {").expect("cron_read");
+        let b = FAILBACK_BODY
+            .find("orphan_or_busy() {")
+            .expect("orphan_or_busy");
+        let funcs = &FAILBACK_BODY[a..b];
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("fix1223-cron-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let put = |name: &str, body: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, body).unwrap();
+            let mut m = std::fs::metadata(&p).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut m, 0o755);
+            std::fs::set_permissions(&p, m).unwrap();
+        };
+        let tab = dir.join("tab");
+        let jobs: String = (0..40)
+            .map(|i| format!("{i} * * * * /bin/true job{i}\n"))
+            .collect();
+        put(
+            "crontab",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = -l ]; then cat '{t}'; else cat \"$1\" >'{t}'; echo x >>'{t}.inst'; fi\n",
+                t = tab.display()
+            ),
+        );
+        put("sleep", "#!/bin/sh\nexit 0\n");
+        let script = format!(
+            "take_lock() {{ return 0; }}\nHLOCK=lock; HELD=\nFAILF=nofail\n{funcs}\ncron_edit add 'ircbot:failback:/x' '* * * * * echo new # ircbot:failback:/x:'\necho rc=$?\n"
+        );
+        let run = |fail_cp: bool| -> (String, String) {
+            std::fs::write(&tab, &jobs).unwrap();
+            let _ = std::fs::remove_file(dir.join("tab.inst"));
+            if fail_cp {
+                put("cp", "#!/bin/sh\nhead -n 3 \"$1\" >\"$2\"\nexit 1\n");
+            } else {
+                let _ = std::fs::remove_file(bin.join("cp"));
+            }
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let o = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .current_dir(&dir)
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                std::fs::read_to_string(&tab).unwrap(),
+            )
+        };
+        let (out, after) = run(true);
+        assert!(!out.contains("rc=0"), "{out}");
+        assert_eq!(after, jobs, "a failed cp must leave the crontab as it was");
+        assert!(!dir.join("tab.inst").exists(), "nothing may be installed");
+        let (out, after) = run(false);
+        assert!(out.contains("rc=0"), "{out}");
+        assert_eq!(after.lines().count(), 41);
+        assert!(after.starts_with(&jobs) && after.contains("echo new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tidy_remove_tells_missing_from_failed() {
+        let dir = std::env::temp_dir().join(format!("tidyrm{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let f = dir.join("f");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(matches!(tidy_remove(f.to_str().unwrap()), Ok(true)));
+        assert!(matches!(tidy_remove(f.to_str().unwrap()), Ok(false)));
+        // a directory is not removable with remove_file: a real failure
+        assert!(tidy_remove(dir.join("sub").to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_stage_report_is_retried() {
+        let mut state = crate::state::BotState::for_test();
+        state.hub_authenticated = true;
+        *STAGE.lock().unwrap() = Some(StageState {
+            id: "run".into(),
+            phase: "staged".into(),
+            changed: true,
+            ..Default::default()
+        });
+        crate::hub_client::stage_tick(&mut state);
+        assert_eq!(STAGE.lock().unwrap().as_ref().unwrap().said, 0);
+        assert_eq!(stage_tick().unwrap().0, "run");
+        *STAGE.lock().unwrap() = None;
+    }
+
     use super::*;
     use std::cmp::Ordering::*;
 

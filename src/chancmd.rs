@@ -65,15 +65,18 @@ fn find_chan(state: &mut BotState, nick: &str, name: Option<&str>) -> Option<usi
 /// typed key, a key seen on IRC (channel.rs), a c| line from the hub
 /// (hub_client.rs) and a c| line in the config file all pass it, so a stored
 /// key never holds the field or line separators and is saved unescaped.
-/// Also takes "" (no key).
+/// Also takes "" (no key) and one leading ':' that a 2.5.6 hub or file may
+/// hold (`key_refresh` uses the key without it); `key_ok`, where a person
+/// types a key, refuses it.
 pub fn key_valid(k: &str) -> bool {
-    k.is_empty() || key_ok(k)
+    k.is_empty() || key_ok(k.strip_prefix(':').unwrap_or(k))
 }
 
 /// Also used by the join command (commands.rs, review 2026-12-13 CM-5).
 pub fn key_ok(k: &str) -> bool {
     !k.is_empty()
         && k.len() < MAX_KEY
+        && !k.starts_with(':') // read as the parameter marker
         && k.bytes()
             .all(|c| c > 0x20 && c != 0x7f && c != b',' && c != b'|')
 }
@@ -869,5 +872,19 @@ mod tests {
         assert!(!key_ok("a|b"));
         assert!(!key_ok(&"k".repeat(MAX_KEY)));
         assert!(key_ok(&"k".repeat(MAX_KEY - 1)));
+    }
+
+    #[test]
+    fn bc6_typed_key_refuses_a_colon_stored_key_is_used_without_it() {
+        assert!(!key_ok(":foo"));
+        assert!(key_ok("fo:o") && key_ok("foo"));
+        assert!(key_valid("") && key_valid(":foo") && key_valid("foo"));
+        assert!(!key_valid(":") && !key_valid("::foo"));
+        let mut c = crate::state::Chan {
+            ckey: ":foo".into(),
+            ..Default::default()
+        };
+        crate::channel::key_refresh(&mut c);
+        assert_eq!((c.key.as_str(), c.ckey.as_str()), ("foo", ":foo"));
     }
 }

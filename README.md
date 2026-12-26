@@ -53,6 +53,8 @@ Three short recordings, each also as screenshots with every command ([all walkth
 - No C compiler, OpenSSL or libcurl: crypto, TLS (the pure-Rust `graviola` provider) and HTTPS are Rust crates
 - x86_64 or aarch64 with the CPU features `graviola` needs: on x86_64 aes, pclmulqdq, ssse3, avx, avx2, adx, bmi1, bmi2 (most chips since about 2014); on aarch64 aes, sha2, pmull, neon (Raspberry Pi 5 yes, Pi 4 no)
 
+A CA list on the host, usually the package `ca-certificates`: for IRC servers with `verify` and for updates. No list is built in; without one the bot runs, but those two fail, and the log says so. `SSL_CERT_FILE=/path` names another file.
+
 ## Quick reference
 
 ```bash
@@ -84,6 +86,18 @@ kill $(cat .ircbot.pid)    # stop
 2. **Register it** (hub-managed): `bot add <nick> <uuid> <pubkey>` in the hub console.
 3. **Start it**: `./ircbot`. Run one binary per bot, in a directory only you can write to.
 
+## TLS to IRC servers
+
+Every IRC server has its own setting, on any port:
+
+| Setting | |
+|---|---|
+| `verify` | TLS. The certificate must be valid and carry the server's name, or the bot does not connect |
+| `noverify` | TLS with any certificate; the result of the check is logged and shown on the hub |
+| `off` | plain text |
+
+A server added without a setting is `off`, **on port 6697 too**. Hub-managed: `server add <host[:port]> tls=verify|noverify` and `server set … tls=` in the hub console. Standalone: `+server <host[:port]> verify|noverify` on the bot; on a listed server it changes the setting. Servers from before 2.5.7 have none: on 6697 the bot uses TLS and reports what it finds, elsewhere plain text.
+
 ## Commanding the bot
 
 Each admin and oper makes a keypair (`target/release/keygen <name>`, or the hub's `keygen`) and gives the `.public.b64` to an admin, who adds them on the hub (`user add admin|oper …`). An IRC client script then signs in to the bot and seals every command:
@@ -112,7 +126,7 @@ mkdir -p ~/.irssi/scripts && cp utils/ircbot_irssi_auth.pl ~/.irssi/scripts/   #
 ## Memory safety
 
 - **Own code: `unsafe` forbidden.** `unsafe_code = "forbid"` in `Cargo.toml` and `#![forbid(unsafe_code)]` in every crate root (ircbot, keygen, bot_auth): the compiler refuses any `unsafe` block, function or impl in this repository, and `forbid` cannot be relaxed further down.
-- **Dependencies: not `unsafe`-free.** Like nearly every Rust program that talks to the OS or does fast cryptography, ircbot.rs builds on crates that use `unsafe` inside their own code: the OS interfaces (libc, nix, mio, socket2, signal-hook, getrandom, region for `mlock`), the cryptography (graviola for TLS, curve25519-dalek, aes, sha2, zeroize) and a few general-purpose crates (bytes, http, httparse, jiff, once_cell, base64). [cargo-geiger](https://github.com/geiger-rs/cargo-geiger) at 2.5.6 rates ircbot itself 🔒 (forbids `unsafe`, none used); of its 73 dependency crates (compile-time ones included), ☢️ 36 use `unsafe`, ❓ 23 use none but do not forbid it, 🔒 14 forbid it.
+- **Dependencies: not `unsafe`-free.** Like nearly every Rust program that talks to the OS or does fast cryptography, ircbot.rs builds on crates that use `unsafe` inside their own code: the OS interfaces (libc, nix, mio, socket2, signal-hook, getrandom, region for `mlock`), the cryptography (graviola for TLS, curve25519-dalek, aes, sha2, zeroize) and a few general-purpose crates (bytes, http, httparse, jiff, once_cell, base64). [cargo-geiger](https://github.com/geiger-rs/cargo-geiger) at 2.5.7 rates ircbot itself 🔒 (forbids `unsafe`, none used); of its 72 dependency crates (compile-time ones included), ☢️ 36 use `unsafe`, ❓ 23 use none but do not forbid it, 🔒 13 forbid it.
 - **No C.** Nothing in ircbot.rs compiles C; graviola's assembly is Rust inline `asm!`, so a build needs only `rustc`.
 - Dependencies are kept few, with default features off, and checked against the RustSec advisory database.
 

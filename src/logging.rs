@@ -160,9 +160,13 @@ fn mask_line(isup: &Isupport, line: &str, depth: u32) -> String {
 }
 
 fn local_time_str() -> String {
-    jiff::ZonedDateTime::now()
-        .strftime("%Y-%m-%d %H:%M:%S")
-        .to_string()
+    // `cstr::now`, not the system clock: the clock-step test hook is in it
+    // (C logs through the hooked time()).
+    let zoned = match jiff::Timestamp::from_second(crate::cstr::now()) {
+        Ok(t) => t.to_zoned_datetime(jiff::tz::TimeZone::system()),
+        Err(_) => jiff::ZonedDateTime::now(),
+    };
+    zoned.strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 impl Logger {
@@ -323,6 +327,7 @@ pub fn install_panic_hook() {
             .mode(0o600)
             .open(LOGFILE)
         {
+            // the real clock: no hook file read inside a panic hook
             let t = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());

@@ -12,6 +12,9 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 pub const SLOT_IRC: usize = 0;
 pub const SLOT_HUB: usize = 1;
 pub const SLOT_DCC0: usize = 2;
+/// The resolver threads' waker (bot_resolve): a finished lookup ends the poll
+/// wait early.  Never a link's token (those are generation << 4 | slot).
+pub const WAKE_TOKEN: mio::Token = mio::Token(usize::MAX);
 
 pub fn slot_of(t: mio::Token) -> usize {
     t.0 & 0xf

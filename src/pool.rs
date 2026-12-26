@@ -11,9 +11,13 @@ use sha2::{Digest, Sha256};
 use crate::consts::*;
 use crate::cstr::{eq_ic, now, trunc};
 use crate::pool_rec::{
-    self, POOL_DEFAULT_NET, POOL_S_LINE_MAX, POOL_UUID_LEN, PoolNet, PoolSrv, PoolState,
+    self, POOL_DEFAULT_NET, POOL_S_LINE_MAX, POOL_TLS_DEFAULT_PORT, POOL_UUID_LEN, PoolNet,
+    PoolSrv, PoolState, PoolTls, PoolTlsMode,
 };
-use crate::state::{BotState, PoolEntry, S_CONNECTED, ServerBlock, ServerBlockKind, lww_next_ts};
+use crate::state::{
+    BotState, PoolEntry, PoolTlsRec, S_CONNECTED, ServerBlock, ServerBlockKind, SlotTls,
+    lww_next_ts,
+};
 use crate::{config, hub_client, irc_client, ircf, logm};
 
 // ---- records -------------------------------------------------------------
@@ -22,12 +26,62 @@ fn find(state: &BotState, uuid: &str) -> Option<usize> {
     state.pool.iter().position(|e| e.s.uuid == uuid)
 }
 
+// ---- J| / j| (2.5.7): a server's TLS setting -------------------------------
+
+fn tlsrec_find<'a>(a: &'a [PoolTlsRec], uuid: &str) -> Option<&'a PoolTlsRec> {
+    a.iter().find(|r| r.t.uuid == uuid)
+}
+
+/// Put one record: a new one needs room (`cap`); with `newer_only` an older
+/// stamp than the held one is ignored (still true).
+fn tlsrec_put(a: &mut Vec<PoolTlsRec>, cap: usize, t: &PoolTls, ts: i64, newer_only: bool) -> bool {
+    match a.iter_mut().find(|r| r.t.uuid == t.uuid) {
+        Some(e) => {
+            if newer_only && ts < e.ts {
+                return true;
+            }
+            e.t = t.clone();
+            e.ts = ts;
+        }
+        None => {
+            if a.len() >= cap {
+                return false;
+            }
+            a.push(PoolTlsRec { t: t.clone(), ts });
+        }
+    }
+    true
+}
+
 /// The hub's config carried N|/S| lines: drop the cached pool first.
 pub fn clear(state: &mut BotState) {
+    state.pool_tls.clear();
     state.pool.clear();
     state.pool_net = PoolNet::default();
     state.pool_net_ts = 0;
     state.pool_known = false;
+}
+
+/// 2026-12-23: a config from a 2.5.6 hub has N|/S| but never J|, so replacing
+/// the pool must not empty the cached TLS settings: this copy is taken before
+/// `clear` ...
+pub fn tls_keep_begin(state: &BotState) -> Vec<PoolTlsRec> {
+    state.pool_tls.clone()
+}
+
+/// ... and puts back those of servers still in the new pool (never over a J|
+/// that arrived).
+pub fn tls_keep_end(state: &mut BotState, kept: Vec<PoolTlsRec>) {
+    for r in kept {
+        let live = find(state, &r.t.uuid).is_some_and(|i| !state.pool[i].s.deleted);
+        if !live || tlsrec_find(&state.pool_tls, &r.t.uuid).is_some() {
+            continue;
+        }
+        if state.pool_tls.len() >= MAX_POOL_SERVERS + MAX_POOL_TOMBS {
+            break;
+        }
+        state.pool_tls.push(r);
+    }
 }
 
 /// "<value>|<ts>": the value and the stamp; None without a stamp.
@@ -43,6 +97,18 @@ fn split_ts(data: &str, cap: usize) -> Option<(&str, i64)> {
     }
     let v: i64 = tail.parse().ok()?;
     Some((&data[..bar], v))
+}
+
+/// j|<J value>|<ts> (.cnf only): the setting of a local server (hubless, or a
+/// hub's dormant s| list), keyed by the derived uuid of host:port.
+pub fn local_tls_ingest(state: &mut BotState, data: &str) -> bool {
+    let Some((value, ts)) = split_ts(data, pool_rec::POOL_J_LINE_MAX) else {
+        return false;
+    };
+    let Some(t) = pool_rec::tls_parse(value) else {
+        return false;
+    };
+    tlsrec_put(&mut state.local_tls, MAX_SERVERS, &t, ts, false)
 }
 
 /// I| / U| (2.5.7 PL-2, HP-1): computed by this link's hub, kept in memory
@@ -154,6 +220,19 @@ pub fn ingest_line(state: &mut BotState, tag: u8, data: &str) -> bool {
         state.pool_known = true;
         return true;
     }
+    if tag == b'J' {
+        // a newer or equal stamp replaces: the hub already settled any tie
+        let Some(t) = pool_rec::tls_parse(value) else {
+            return false;
+        };
+        return tlsrec_put(
+            &mut state.pool_tls,
+            MAX_POOL_SERVERS + MAX_POOL_TOMBS,
+            &t,
+            ts,
+            true,
+        );
+    }
     if tag != b'S' {
         return false;
     }
@@ -192,6 +271,12 @@ pub fn format_lines(state: &BotState) -> Option<String> {
     for e in &state.pool {
         let v = pool_rec::srv_format(&e.s)?;
         out.push_str(&format!("S|{}|{}\n", v, e.ts));
+    }
+    for (tag, a) in [('J', &state.pool_tls), ('j', &state.local_tls)] {
+        for r in a {
+            let v = pool_rec::tls_format(&r.t)?;
+            out.push_str(&format!("{tag}|{}|{}\n", v, r.ts));
+        }
     }
     if state.pool_order_known {
         let mut o = state.pool_order.clone();
@@ -559,7 +644,7 @@ fn offer_local(state: &mut BotState) -> bool {
     }
     // Every local s| as an S| add stamped 0: it loses to anything a hub holds,
     // a deleted server above all (plan D15); the hub stamps an unknown one.
-    let cap = MAX_SERVERS * POOL_S_LINE_MAX;
+    let cap = MAX_SERVERS * (POOL_S_LINE_MAX + pool_rec::POOL_J_LINE_MAX);
     let mut lines = String::new();
     let mut sent = 0;
     for ls in state.local_servers.clone() {
@@ -595,6 +680,17 @@ fn offer_local(state: &mut BotState) -> bool {
         }
         lines.push_str(&line);
         sent += 1;
+        // its setting rides with it, stamped 0: the hub takes it only when it
+        // holds no record for this server at all
+        if let Some(lt) = tlsrec_find(&state.local_tls, &s.uuid)
+            && let Some(jv) = pool_rec::tls_format(&lt.t)
+        {
+            let jl = format!("J|{jv}|0\n");
+            if lines.len() + jl.len() >= cap {
+                break;
+            }
+            lines.push_str(&jl);
+        }
     }
     // In frames of at most POOL_PUSH_CHUNK, split at line boundaries: the hub
     // reads one push into a MAX_BUFFER work buffer, and nothing may be cut.
@@ -640,6 +736,27 @@ pub fn after_hub_config(state: &mut BotState) {
     purge_local(state);
 }
 
+/// True when a server of the local list has this TLS-record uuid.
+fn local_tls_listed(state: &BotState, uuid: &str) -> bool {
+    state.local_servers.iter().any(|ls| {
+        pool_rec::hostport_parse(ls)
+            .and_then(|(h, p)| pool_rec::srv_uuid(POOL_DEFAULT_NET, &h, p))
+            .is_some_and(|u| u == uuid)
+    })
+}
+
+/// A full table: a dormant record (of a server no longer listed) makes room for
+/// the record of `uuid`, so a `verify` of a kept server is never lost.
+fn local_tls_room(state: &mut BotState, uuid: &str) {
+    if state.local_tls.len() >= MAX_SERVERS
+        && !state.local_tls.iter().any(|r| r.t.uuid == uuid)
+        && let Some(k) = (0..state.local_tls.len())
+            .find(|&k| !local_tls_listed(state, &state.local_tls[k].t.uuid))
+    {
+        state.local_tls.remove(k);
+    }
+}
+
 /// The last hub was removed: the usable pool becomes the local s| list.
 pub fn go_hubless(state: &mut BotState) {
     if state.pool.is_empty() {
@@ -678,6 +795,21 @@ pub fn go_hubless(state: &mut BotState) {
     }
     // The pool is the hub's; without one it has nothing to keep it current.
     // N| stays: it is the network check standalone too.
+    // the hub's settings stay with the servers (an unset one keeps its
+    // "checking" default on 6697 and its warning)
+    for i in 0..state.pool_tls.len() {
+        if state.pool_tls[i].t.deleted {
+            continue;
+        }
+        let uuid = state.pool_tls[i].t.uuid.clone();
+        if !local_tls_listed(state, &uuid) {
+            continue;
+        }
+        local_tls_room(state, &uuid);
+        let t = state.pool_tls[i].t.clone();
+        tlsrec_put(&mut state.local_tls, MAX_SERVERS, &t, lww_next_ts(0), false);
+    }
+    state.pool_tls.clear();
     state.pool.clear();
     state.pool_migrated = false;
     let n = state.local_servers.len();
@@ -689,6 +821,146 @@ pub fn go_hubless(state: &mut BotState) {
         if n == 1 { "" } else { "s" }
     );
     servers_rebuild(state);
+}
+
+// ---- the TLS setting of a dial slot (2.5.7) --------------------------------
+
+/// The record for slot `idx` (None = a `jump` outside the list): a pool
+/// entry's by its uuid, a local server's by the uuid derived from host:port;
+/// the hub's record wins over a local one.  C `pool_slot_tls`.
+pub fn slot_tls(state: &BotState, idx: Option<usize>, host: &str, port: i32) -> SlotTls {
+    let mut out = SlotTls::default();
+    let listed = idx.filter(|&i| i < state.server_list.len());
+    let from_slot = listed
+        .and_then(|i| state.dial_uuid.get(i))
+        .filter(|u| !u.is_empty())
+        .cloned();
+    let uuid = if let Some(u) = from_slot {
+        u
+    } else if let Some(u) = pool_rec::srv_uuid(POOL_DEFAULT_NET, host, port) {
+        // a host name or a bracketed literal, as passed
+        u
+    } else if let Some(i) = listed {
+        // a local slot dialed or shown with its brackets taken off
+        // ("2001:db8::1"): the setting is stored under the uuid of the listed
+        // text "[v6]:port" (2026-12-23 #3)
+        match pool_rec::hostport_parse(&state.server_list[i])
+            .and_then(|(h, p)| pool_rec::srv_uuid(POOL_DEFAULT_NET, &h, p))
+        {
+            Some(u) => u,
+            None => {
+                // a setting that cannot be looked up is never "off" or "checking"
+                out.have = true;
+                out.mode = PoolTlsMode::Verify;
+                return out;
+            }
+        }
+    } else if !host.starts_with('[') && host.contains(':') {
+        // a one-off IPv6 literal, brackets stripped
+        pool_rec::srv_uuid(POOL_DEFAULT_NET, &format!("[{host}]"), port).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut r = None;
+    if !uuid.is_empty() {
+        r = tlsrec_find(&state.pool_tls, &uuid).filter(|r| !r.t.deleted);
+        if r.is_none() {
+            r = tlsrec_find(&state.local_tls, &uuid).filter(|r| !r.t.deleted);
+        }
+    }
+    if let Some(r) = r {
+        out.have = true;
+        out.mode = r.t.mode;
+        out.by_auto = r.t.by_auto;
+        return out;
+    }
+    // no record: a server older than 2.5.7.  On the TLS default port it is
+    // "checking" (TLS, any certificate, the result reported); elsewhere off
+    if port == POOL_TLS_DEFAULT_PORT {
+        out.checking = true;
+        out.mode = PoolTlsMode::Noverify;
+    } else {
+        out.mode = PoolTlsMode::Off;
+    }
+    out
+}
+
+/// A small number that changes with the setting a dial slot has (never 0).
+pub fn tls_sig(t: &SlotTls) -> u8 {
+    1 + t.mode as u8 + 4 * u8::from(t.checking) + 8 * u8::from(t.have) + 16 * u8::from(t.by_auto)
+}
+
+/// `tls_sig` of the setting now in force for listed slot `idx`; None when the
+/// listed text cannot be parsed (the hold then stays).
+pub fn slot_tls_sig(state: &BotState, idx: usize) -> Option<u8> {
+    let (h, p) = pool_rec::hostport_parse(state.server_list.get(idx)?)?;
+    Some(tls_sig(&slot_tls(state, Some(idx), &h, p)))
+}
+
+/// The log / `servers` word of a slot's setting.
+pub fn slot_tls_word(t: &SlotTls) -> &'static str {
+    if t.checking {
+        "checking"
+    } else {
+        pool_rec::tls_mode_name(t.mode)
+    }
+}
+
+/// A certificate-check result to the hub (CMD_SERVER_REPORT, kinds tlsok /
+/// tlsbad / tlsnoca / tlserr / tlsneeds), for the pool entry the bot dialed.
+/// Network empty; the detail is clean printable text.  C `tls_report`.
+pub fn tls_report(state: &mut BotState, entry: &str, kind: &str, reason: &str, names: &str) {
+    if entry.is_empty() || state.hubs.is_empty() || !pool_rec::tls_kind_ok(kind) {
+        return;
+    }
+    let detail = pool_rec::tls_detail_format(reason, names, pool_rec::POOL_TLS_DETAIL_MAX + 1)
+        .unwrap_or_default();
+    let payload = format!("{entry}|{kind}||{detail}");
+    let sent = report_out(state, &payload);
+    if kind != "tlsneeds" {
+        state.tls_last.entry = trunc(entry, POOL_UUID_LEN + 1).to_string();
+        state.tls_last.payload = payload;
+        state.tls_last.sent = sent;
+    }
+}
+
+/// The payload to the hub; unit tests collect it instead (no hub link here).
+fn report_out(state: &mut BotState, payload: &str) -> bool {
+    #[cfg(test)]
+    if let Some(r) = tests::take_report_hook(payload) {
+        return r;
+    }
+    hub_client::send_server_report(state, payload)
+}
+
+/// A new hub link: the hub (restarted, or another one) keeps check results in
+/// memory only, and the bot may have dialed while no hub was up.
+pub fn tls_report_hub_down(state: &mut BotState) {
+    state.tls_last.sent = false;
+}
+
+#[cfg(test)]
+fn tls_test_link() -> bool {
+    tests::test_tls_link()
+}
+#[cfg(not(test))]
+fn tls_test_link() -> bool {
+    false
+}
+
+/// Say it again while the bot is still on that server.
+fn tls_report_resend(state: &mut BotState) {
+    let tls = state.irc.as_ref().is_some_and(|c| c.is_tls()) || tls_test_link();
+    if state.tls_last.sent
+        || state.tls_last.entry.is_empty()
+        || !tls
+        || state.irc_link != "up"
+        || state.irc_link_entry != state.tls_last.entry
+    {
+        return;
+    }
+    let p = state.tls_last.payload.clone();
+    state.tls_last.sent = report_out(state, &p);
 }
 
 // ---- +server / -server ---------------------------------------------------
@@ -741,15 +1013,100 @@ fn push_entry(state: &mut BotState, e: &PoolEntry) -> bool {
 /// +server: the local list (standalone) or an S| add pushed to the hub's
 /// pool (hub-managed).  Err holds the reason for the admin.
 pub fn servers_add(state: &mut BotState, hostport: &str) -> Result<(), String> {
+    servers_add_tls(state, hostport, None)
+}
+
+/// False when the setting could not be stored (a bad name, or no room).
+fn local_tls_set(state: &mut BotState, host: &str, port: i32, mode: PoolTlsMode) -> bool {
+    let Some(uuid) = pool_rec::srv_uuid(POOL_DEFAULT_NET, host, port) else {
+        return false;
+    };
+    local_tls_room(state, &uuid);
+    let prev = tlsrec_find(&state.local_tls, &uuid).map_or(0, |r| r.ts);
+    let t = PoolTls {
+        uuid,
+        mode,
+        by_auto: false,
+        deleted: false,
+    };
+    tlsrec_put(
+        &mut state.local_tls,
+        MAX_SERVERS,
+        &t,
+        lww_next_ts(prev),
+        false,
+    )
+}
+
+fn local_tls_drop(state: &mut BotState, host: &str, port: i32) {
+    let Some(uuid) = pool_rec::srv_uuid(POOL_DEFAULT_NET, host, port) else {
+        return;
+    };
+    if let Some(i) = state.local_tls.iter().position(|r| r.t.uuid == uuid) {
+        state.local_tls.swap_remove(i);
+    }
+}
+
+/// The wizard's / hubless local server: its setting as typed (None = off),
+/// always recorded.
+pub fn local_tls_set_word(state: &mut BotState, hostport: &str, word: Option<&str>) -> bool {
+    let Some((host, port)) = pool_rec::hostport_parse(hostport) else {
+        return false;
+    };
+    let mut mode = PoolTlsMode::Off;
+    if let Some(w) = word.filter(|w| !w.is_empty()) {
+        match pool_rec::tls_mode_parse(w) {
+            Some(m) => mode = m,
+            None => return false,
+        }
+    }
+    local_tls_set(state, &host, port, mode)
+}
+
+fn push_tls(state: &mut BotState, t: &PoolTls, ts: i64) -> bool {
+    let Some(v) = pool_rec::tls_format(t) else {
+        return false;
+    };
+    let line = format!("J|{v}|{ts}\n");
+    hub_client::push_lines(state, &line)
+}
+
+/// +server <host[:port]> [verify|noverify|off]: the setting typed with it
+/// (None = none: plain).
+pub fn servers_add_tls(
+    state: &mut BotState,
+    hostport: &str,
+    tls: Option<&str>,
+) -> Result<(), String> {
+    let mut mode = PoolTlsMode::Off;
+    if let Some(w) = tls {
+        match pool_rec::tls_mode_parse(w) {
+            Some(m) => mode = m,
+            None => return Err(format!("'{w}' is not verify, noverify or off")),
+        }
+    }
     let Some((host, port)) = pool_rec::hostport_parse(hostport) else {
         return Err(format!("'{hostport}' is not host[:port]"));
     };
     if state.hubs.is_empty() {
         if local_find(state, hostport) {
-            return Err(format!("'{hostport}' is already listed"));
+            if tls.is_none() {
+                return Err(format!("'{hostport}' is already listed"));
+            }
+            // a TLS word on a listed server sets its setting (the TLS alert's hint)
+            if !local_tls_set(state, &host, port, mode) {
+                return Err("the TLS settings table is full".into());
+            }
+            changed(state); // also releases a hold set under the old setting (BB-6)
+            config::write_with_state_pass(state);
+            return Ok(());
         }
         if state.local_servers.len() >= MAX_SERVERS {
             return Err(format!("the server list is full ({MAX_SERVERS})"));
+        }
+        // always written: no setting typed = plain text, 6697 included
+        if !local_tls_set(state, &host, port, mode) {
+            return Err("the TLS settings table is full".into());
         }
         state.local_servers.push(hostport.to_string());
         servers_rebuild(state);
@@ -787,6 +1144,27 @@ pub fn servers_add(state: &mut BotState, hostport: &str) -> Result<(), String> {
     if !push_entry(state, &next) {
         return Err("could not send it to the hub".into());
     }
+    {
+        // the setting follows the entry (S| then J|); the hub keeps it only when
+        // it holds no live record, and says so by its next config
+        let t = PoolTls {
+            uuid: next.s.uuid.clone(),
+            mode,
+            by_auto: false,
+            deleted: false,
+        };
+        let jts = lww_next_ts(tlsrec_find(&state.pool_tls, &next.s.uuid).map_or(0, |r| r.ts));
+        if !push_tls(state, &t, jts) {
+            return Err("could not send it to the hub".into());
+        }
+        tlsrec_put(
+            &mut state.pool_tls,
+            MAX_POOL_SERVERS + MAX_POOL_TOMBS,
+            &t,
+            jts,
+            false,
+        );
+    }
     match ei {
         Some(i) => state.pool[i] = next,
         None => state.pool.push(next),
@@ -804,6 +1182,9 @@ pub fn servers_del(state: &mut BotState, what: &str) -> Result<(), String> {
             return Err(format!("server '{what}' not found"));
         };
         state.local_servers.remove(i);
+        if let Some((h, p)) = pool_rec::hostport_parse(what) {
+            local_tls_drop(state, &h, p);
+        }
         servers_rebuild(state);
         config::write_with_state_pass(state);
         return Ok(());
@@ -852,6 +1233,25 @@ pub fn changed(state: &mut BotState) {
         }
     }
     servers_rebuild(state);
+    // 2026-12-23 #8: a TLS hold belongs to the setting it was set under.  A
+    // slot whose setting changed (the admin corrected tls=) is released; every
+    // other hold, and the other fields of this one, stay.
+    for i in 0..state.server_list.len().min(state.server_blocks.len()) {
+        let k = state.server_blocks[i].kind;
+        if k != ServerBlockKind::Tls && k != ServerBlockKind::NeedsTls {
+            continue;
+        }
+        // a text that cannot be parsed keeps its hold, as in C
+        if slot_tls_sig(state, i).is_none_or(|sig| sig == state.server_blocks[i].tls_sig) {
+            continue;
+        }
+        let b = &mut state.server_blocks[i];
+        b.kind = ServerBlockKind::None;
+        b.until = 0;
+        b.strikes = 0;
+        b.reason.clear();
+        b.tls_sig = 0;
+    }
 }
 
 // ---- the NETWORK= check (plan §5.4) --------------------------------------
@@ -892,7 +1292,7 @@ fn netcheck_report(state: &mut BotState, kind: &str) {
 /// The server's own 004 name as a report field: a hostname's bytes only
 /// ([A-Za-z0-9.-_]), never a '|' or ',' that would shift the hub's fields
 /// (2.5.5 A3).  Anything else is sent empty (the hub shows the entry's host).
-fn server_name_ok(s: &str) -> bool {
+pub(crate) fn server_name_ok(s: &str) -> bool {
     s.len() <= 255
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
@@ -1374,6 +1774,7 @@ pub fn link_note(state: &mut BotState, link: &str, entry: Option<&str>) {
 /// After a fresh hub link (its config): the link state again.
 pub fn link_resend(state: &mut BotState) {
     link_send(state);
+    tls_report_resend(state);
 }
 
 // ---- the pick: the order, held slots out, the pace gap --------------------
@@ -1383,6 +1784,20 @@ pub fn link_resend(state: &mut BotState) {
 /// gap ago is out too (the second value says when the first one is back);
 /// one whose last attempt failed lately goes after every other one.  None =
 /// nothing to dial now.
+/// The next free slot of the bot's own order after the one it is on, skipping
+/// held servers and wrapping back to the first at the end (BB-7).
+pub fn next_slot(state: &BotState, now: i64) -> Option<usize> {
+    let n = state.server_list.len().min(state.server_blocks.len());
+    let cur = state.irc_server_idx.filter(|&c| c < n)?;
+    if n < 2 {
+        return None;
+    }
+    (1..n).map(|k| (cur + k) % n).find(|&i| {
+        let b = &state.server_blocks[i];
+        b.kind != ServerBlockKind::BannedPerm && !(b.kind != ServerBlockKind::None && b.until > now)
+    })
+}
+
 pub fn pick_slot(state: &BotState, now: i64) -> (Option<usize>, i64) {
     let gap = if state.pool_order_known {
         i64::from(state.pool_order.gap)
@@ -1596,6 +2011,607 @@ pub fn move_to_first(state: &mut BotState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// payloads "sent to the hub" by tls_report, and whether the hub link takes them
+        static OUT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+        static LINK_OK: Cell<bool> = const { Cell::new(true) };
+        static TLS_LINK: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(super) fn take_report_hook(payload: &str) -> Option<bool> {
+        OUT.with(|o| {
+            o.borrow_mut().as_mut().map(|v| {
+                let ok = LINK_OK.with(Cell::get);
+                if ok {
+                    v.push(payload.to_string());
+                }
+                ok
+            })
+        })
+    }
+    pub(super) fn test_tls_link() -> bool {
+        TLS_LINK.with(Cell::get)
+    }
+
+    fn mkstate() -> BotState {
+        let mut s = BotState::for_test();
+        s.retired = true; // no config file is written from a unit test
+        s
+    }
+
+    fn uuid_of(host: &str, port: i32) -> String {
+        pool_rec::srv_uuid(POOL_DEFAULT_NET, host, port).unwrap()
+    }
+
+    fn jline(uuid: &str, mode: &str, by: &str, op: &str, ts: i64) -> String {
+        format!("{uuid}|{mode}|{by}|{op}|{ts}")
+    }
+
+    fn one_slot(s: &mut BotState, hostport: &str, uuid: &str) {
+        s.server_list = vec![hostport.to_string()];
+        s.dial_uuid = vec![uuid.to_string()];
+    }
+
+    fn slot(s: &BotState, host: &str, port: i32) -> SlotTls {
+        slot_tls(s, Some(0), host, port)
+    }
+
+    /// tls1222_bot_probe records()
+    #[test]
+    fn tls_records_ingest_and_bounds() {
+        let mut s = mkstate();
+        let u = uuid_of("irc.example.net", 6697);
+        // newer or equal replaces, older is kept
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "verify", "admin", "add", 100)
+        ));
+        assert_eq!(s.pool_tls.len(), 1);
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "off", "admin", "add", 50)
+        ));
+        assert_eq!(s.pool_tls[0].t.mode, PoolTlsMode::Verify);
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "noverify", "auto", "add", 100)
+        ));
+        assert!(s.pool_tls[0].t.mode == PoolTlsMode::Noverify && s.pool_tls[0].t.by_auto);
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "off", "admin", "add", 200)
+        ));
+        assert!(s.pool_tls[0].t.mode == PoolTlsMode::Off && s.pool_tls.len() == 1);
+        // malformed: refused, nothing stored
+        for bad in ["", "x|1", "nope|verify|admin|add|5", "||||", "x"] {
+            assert!(!ingest_line(&mut s, b'J', bad), "{bad:?}");
+        }
+        assert!(!ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "verify", "admin", "add", -3)
+        ));
+        assert!(!ingest_line(
+            &mut s,
+            b'J',
+            &format!("{u}|verify|admin|add|99999999999999999999999")
+        ));
+        assert!(!ingest_line(
+            &mut s,
+            b'J',
+            &format!("{u}|verify|admin|add|12x")
+        ));
+        assert_eq!(s.pool_tls.len(), 1);
+        // the table is bounded
+        let mut took = 0;
+        for i in 0..MAX_POOL_SERVERS + MAX_POOL_TOMBS + 10 {
+            let nu = format!("{:08x}-2222-4333-8444-555555555555", i + 1);
+            took += usize::from(ingest_line(
+                &mut s,
+                b'J',
+                &jline(&nu, "off", "admin", "add", 10),
+            ));
+        }
+        assert_eq!(s.pool_tls.len(), MAX_POOL_SERVERS + MAX_POOL_TOMBS);
+        assert_eq!(took, MAX_POOL_SERVERS + MAX_POOL_TOMBS - 1);
+        // clear drops the hub's records, keeps the local ones
+        assert!(local_tls_ingest(
+            &mut s,
+            "11111111-2222-4333-8444-555555555555|verify|admin|add|7"
+        ));
+        clear(&mut s);
+        assert!(s.pool_tls.is_empty() && s.local_tls.len() == 1);
+        assert!(!local_tls_ingest(&mut s, "garbage|1"));
+    }
+
+    /// tls1222_bot_probe cnf_roundtrip()
+    #[test]
+    fn tls_cnf_roundtrip() {
+        let mut s = mkstate();
+        let u = uuid_of("irc.example.net", 6697);
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "noverify", "auto", "add", 1)
+        ));
+        let u2 = uuid_of("irc2.example.net", 9999);
+        assert!(local_tls_ingest(
+            &mut s,
+            &jline(&u2, "verify", "admin", "add", 55)
+        ));
+        let buf = format_lines(&s).unwrap();
+        assert!(buf.starts_with("J|") && !buf.contains("\nJ|"));
+        assert!(buf.contains("|noverify|auto|add|1\n"));
+        assert!(buf.contains("\nj|") && buf.contains("|verify|admin|add|55\n"));
+        let mut t = mkstate();
+        for line in buf.lines() {
+            assert_eq!(line.as_bytes()[1], b'|');
+            match line.as_bytes()[0] {
+                b'J' => assert!(ingest_line(&mut t, b'J', &line[2..])),
+                b'j' => assert!(local_tls_ingest(&mut t, &line[2..])),
+                _ => {}
+            }
+        }
+        assert!(t.pool_tls.len() == 1 && t.local_tls.len() == 1);
+        assert!(t.pool_tls[0].t.mode == PoolTlsMode::Noverify && t.pool_tls[0].t.by_auto);
+        assert_eq!(t.pool_tls[0].ts, 1);
+        assert!(t.local_tls[0].t.mode == PoolTlsMode::Verify && t.local_tls[0].ts == 55);
+    }
+
+    /// tls1222_bot_probe slot_modes()
+    #[test]
+    fn tls_slot_modes() {
+        let mut s = mkstate();
+        let t = slot(&s, "irc.example.net", 6697);
+        assert!(t.checking && !t.have && t.mode == PoolTlsMode::Noverify);
+        assert_eq!(slot_tls_word(&t), "checking");
+        let t = slot(&s, "irc.example.net", 6667);
+        assert!(!t.checking && !t.have && t.mode == PoolTlsMode::Off);
+        assert_eq!(slot_tls_word(&t), "off");
+        assert_eq!(slot(&s, "irc.example.net", 9999).mode, PoolTlsMode::Off);
+        // a hub's record, by the slot's pool uuid, on any port
+        let u = uuid_of("irc.example.net", 9999);
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "verify", "admin", "add", 10)
+        ));
+        one_slot(&mut s, "irc.example.net:9999", &u);
+        let t = slot(&s, "irc.example.net", 9999);
+        assert!(t.have && t.mode == PoolTlsMode::Verify && !t.checking);
+        assert_eq!(slot_tls_word(&t), "verify");
+        // off on 6697 is off: the setting, not the port, decides
+        let u = uuid_of("irc.example.net", 6697);
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "off", "admin", "add", 10)
+        ));
+        s.dial_uuid[0] = u.clone();
+        let t = slot(&s, "irc.example.net", 6697);
+        assert!(t.have && t.mode == PoolTlsMode::Off && !t.checking);
+        // an automatic noverify keeps its mark
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "noverify", "auto", "add", 11)
+        ));
+        let t = slot(&s, "irc.example.net", 6697);
+        assert!(t.mode == PoolTlsMode::Noverify && t.by_auto && !t.checking);
+        // a tombstone is no setting: back to the default
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "noverify", "auto", "del", 12)
+        ));
+        let t = slot(&s, "irc.example.net", 6697);
+        assert!(!t.have && t.checking);
+        // a local slot (no pool uuid): its j| record by host:port
+        s.dial_uuid[0].clear();
+        let u = uuid_of("other.example.net", 6667);
+        assert!(local_tls_ingest(
+            &mut s,
+            &jline(&u, "noverify", "admin", "add", 3)
+        ));
+        let t = slot(&s, "other.example.net", 6667);
+        assert!(t.have && t.mode == PoolTlsMode::Noverify);
+        let t = slot(&s, "other.example.net", 6668);
+        assert!(!t.have && t.mode == PoolTlsMode::Off);
+        // a jump outside the list (no slot) still gets the default for its port
+        assert!(slot_tls(&s, None, "elsewhere.example.net", 6697).checking);
+        assert_eq!(
+            slot_tls(&s, None, "elsewhere.example.net", 6667).mode,
+            PoolTlsMode::Off
+        );
+        // a hub's record wins over a local one for the same server
+        let u = uuid_of("both.example.net", 6697);
+        assert!(local_tls_ingest(
+            &mut s,
+            &jline(&u, "off", "admin", "add", 1)
+        ));
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&u, "verify", "admin", "add", 1)
+        ));
+        let t = slot_tls(&s, None, "both.example.net", 6697);
+        assert!(t.have && t.mode == PoolTlsMode::Verify);
+    }
+
+    /// fix1223_bot_pool_probe ipv6(): a listed IPv6 literal dialed or shown with its
+    /// brackets taken off finds its record; one-off literals too; a listed text that
+    /// cannot be parsed is "verify", never off / checking
+    #[test]
+    fn tls_listed_ipv6_literal_finds_its_record() {
+        let mut s = mkstate();
+        let local = "[2001:db8::1]:6697";
+        s.local_servers = vec![local.into()];
+        assert!(local_tls_set_word(&mut s, local, Some("verify")));
+        servers_rebuild(&mut s);
+        assert_eq!(s.server_list, vec![local.to_string()]);
+        // as passed (brackets kept) and with the brackets stripped
+        for h in ["[2001:db8::1]", "2001:db8::1"] {
+            let t = slot_tls(&s, Some(0), h, 6697);
+            assert!(
+                t.have && t.mode == PoolTlsMode::Verify && !t.checking,
+                "{h}"
+            );
+        }
+        // a one-off literal (no slot), brackets stripped
+        assert!(local_tls_set_word(
+            &mut s,
+            "[2001:db8::2]:6667",
+            Some("noverify")
+        ));
+        let t = slot_tls(&s, None, "2001:db8::2", 6667);
+        assert!(t.have && t.mode == PoolTlsMode::Noverify);
+        // not listed, no record: the default for its port
+        assert!(slot_tls(&s, None, "2001:db8::3", 6697).checking);
+        assert_eq!(
+            slot_tls(&s, None, "2001:db8::3", 6667).mode,
+            PoolTlsMode::Off
+        );
+        // a listed text that cannot be parsed: verify
+        s.server_list = vec!["bad host:6697".into()];
+        s.dial_uuid = vec![String::new()];
+        let t = slot_tls(&s, Some(0), "bad host", 6697);
+        assert!(t.have && t.mode == PoolTlsMode::Verify && !t.checking);
+    }
+
+    /// fix1223_bot_pool_probe hold(): a TLS hold goes when that slot's setting changes
+    #[test]
+    fn tls_hold_released_when_the_setting_changed() {
+        let mut s = mkstate();
+        let sv = "irc.x.example:6697";
+        s.local_servers = vec![sv.into(), "irc.y.example:6667".into()];
+        assert!(local_tls_set_word(&mut s, sv, Some("off")));
+        servers_rebuild(&mut s);
+        let sig = slot_tls_sig(&s, 0).unwrap();
+        let t = now() + 3000;
+        s.server_blocks[0] = ServerBlock {
+            kind: ServerBlockKind::NeedsTls,
+            until: t,
+            strikes: 1,
+            reason: "expects TLS".into(),
+            last_fail: 77,
+            tls_sig: sig,
+            ..Default::default()
+        };
+        s.server_blocks[1] = ServerBlock {
+            kind: ServerBlockKind::BannedTemp,
+            until: t,
+            tls_sig: 99,
+            ..Default::default()
+        };
+        changed(&mut s); // the setting is the one the hold was set under
+        assert_eq!(s.server_blocks[0].kind, ServerBlockKind::NeedsTls);
+        assert_eq!(s.server_blocks[0].until, t);
+        // the admin corrects tls= on the hub
+        assert!(local_tls_set_word(&mut s, sv, Some("verify")));
+        changed(&mut s);
+        let b = &s.server_blocks[0];
+        assert!(b.kind == ServerBlockKind::None && b.until == 0 && b.strikes == 0);
+        assert!(b.reason.is_empty() && b.last_fail == 77);
+        assert_eq!(s.server_blocks[1].kind, ServerBlockKind::BannedTemp);
+        // a Tls hold goes the same way
+        let sig = slot_tls_sig(&s, 0).unwrap();
+        s.server_blocks[0].kind = ServerBlockKind::Tls;
+        s.server_blocks[0].tls_sig = sig;
+        s.server_blocks[0].until = t;
+        changed(&mut s);
+        assert_eq!(s.server_blocks[0].kind, ServerBlockKind::Tls);
+        assert!(local_tls_set_word(&mut s, sv, Some("noverify")));
+        changed(&mut s);
+        assert_eq!(s.server_blocks[0].kind, ServerBlockKind::None);
+    }
+
+    /// tls1222_bot_probe plus_server()
+    #[test]
+    fn tls_plus_server() {
+        let mut s = mkstate();
+        assert!(servers_add_tls(&mut s, "plain.example.net:6697", None).is_ok());
+        let p = slot(&s, "plain.example.net", 6697);
+        assert!(!p.checking && p.have && p.mode == PoolTlsMode::Off);
+        assert!(servers_add_tls(&mut s, "tls.example.net:6697", Some("verify")).is_ok());
+        let p = slot(&s, "tls.example.net", 6697);
+        assert!(p.have && p.mode == PoolTlsMode::Verify);
+        assert!(servers_add_tls(&mut s, "odd.example.net:9999", Some("noverify")).is_ok());
+        let p = slot(&s, "odd.example.net", 9999);
+        assert!(p.have && p.mode == PoolTlsMode::Noverify);
+        assert!(servers_add(&mut s, "bare.example.net").is_ok());
+        let p = slot(&s, "bare.example.net", 6667);
+        assert!(p.have && p.mode == PoolTlsMode::Off);
+        assert!(s.local_servers.len() == 4 && s.local_tls.len() == 4);
+        // a word that is not a setting is refused and nothing is added
+        assert!(servers_add_tls(&mut s, "x.example.net", Some("maybe")).is_err());
+        assert_eq!(s.local_servers.len(), 4);
+        // a second add of the same server with no word is refused, its setting is
+        // not touched (with a word it sets the setting: plus_server_word)
+        assert!(servers_add_tls(&mut s, "tls.example.net:6697", None).is_err());
+        assert_eq!(slot(&s, "tls.example.net", 6697).mode, PoolTlsMode::Verify);
+        // -server removes the record with the entry
+        assert!(servers_del(&mut s, "tls.example.net:6697").is_ok());
+        let p = slot(&s, "tls.example.net", 6697);
+        assert!(!p.have && p.checking && s.local_tls.len() == 3);
+        // a 2.5.6 config: s| lines and no j| records; an old 6697 entry is "checking"
+        let mut o = mkstate();
+        o.local_servers = vec![
+            "old.example.net:6697".into(),
+            "old2.example.net:6667".into(),
+        ];
+        let t = slot(&o, "old.example.net", 6697);
+        assert!(t.checking && t.mode == PoolTlsMode::Noverify && !t.have);
+        let t = slot(&o, "old2.example.net", 6667);
+        assert!(!t.checking && t.mode == PoolTlsMode::Off);
+    }
+
+    /// tls1222_bot_probe hubless_keeps()
+    #[test]
+    fn tls_hubless_keeps_settings() {
+        let mut s = mkstate();
+        let mk = |host: &str, port: i32| {
+            let u = uuid_of(host, port);
+            PoolSrv {
+                uuid: u,
+                net_id: POOL_DEFAULT_NET.into(),
+                host: host.into(),
+                port,
+                weight: 1,
+                ..Default::default()
+            }
+        };
+        let (a, b) = (mk("irc.a.example", 6697), mk("irc.b.example", 9999));
+        for x in [&a, &b] {
+            let line = format!("{}|10", pool_rec::srv_format(x).unwrap());
+            assert!(ingest_line(&mut s, b'S', &line));
+        }
+        s.pool_known = true;
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&a.uuid, "noverify", "auto", "add", 1)
+        ));
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&b.uuid, "verify", "admin", "add", 20)
+        ));
+        go_hubless(&mut s);
+        assert!(s.local_servers.len() == 2 && s.pool.is_empty() && s.pool_tls.is_empty());
+        assert_eq!(s.local_tls.len(), 2);
+        let t = slot_tls(&s, None, &a.host, 6697);
+        assert!(t.have && t.mode == PoolTlsMode::Noverify && t.by_auto);
+        let t = slot_tls(&s, None, &b.host, 9999);
+        assert!(t.have && t.mode == PoolTlsMode::Verify && !t.by_auto);
+    }
+
+    /// fix1224_bot_pool_probe full_table_keeps_verify() (DL-13): the last hub
+    /// removed keeps the `verify` of a kept server when the local table is full
+    /// of dormant records
+    #[test]
+    fn hubless_keeps_verify_in_a_full_table() {
+        let mut s = mkstate();
+        let b = PoolSrv {
+            uuid: uuid_of("irc.b.example", 9999),
+            net_id: POOL_DEFAULT_NET.into(),
+            host: "irc.b.example".into(),
+            port: 9999,
+            weight: 1,
+            ..Default::default()
+        };
+        let line = format!("{}|10", pool_rec::srv_format(&b).unwrap());
+        assert!(ingest_line(&mut s, b'S', &line));
+        s.pool_known = true;
+        assert!(ingest_line(
+            &mut s,
+            b'J',
+            &jline(&b.uuid, "verify", "admin", "add", 20)
+        ));
+        for i in 0..MAX_SERVERS {
+            let t = PoolTls {
+                uuid: uuid_of(&format!("gone{i}.example"), 6697),
+                mode: PoolTlsMode::Noverify,
+                ..Default::default()
+            };
+            assert!(tlsrec_put(&mut s.local_tls, MAX_SERVERS, &t, 5, false));
+        }
+        assert_eq!(s.local_tls.len(), MAX_SERVERS);
+        go_hubless(&mut s);
+        assert_eq!(s.local_servers.len(), 1);
+        let t = slot_tls(&s, None, &b.host, 9999);
+        assert!(t.have && t.mode == PoolTlsMode::Verify && !t.by_auto);
+        assert_eq!(s.local_tls.len(), MAX_SERVERS);
+    }
+
+    /// fix1224_bot_pool_probe plus_server_word() (DL-09): hubless, +server with a
+    /// TLS word on a listed server sets its setting; with no word it is "already listed"
+    #[test]
+    fn plus_server_word_sets_a_listed_server() {
+        let mut s = mkstate();
+        assert!(servers_add_tls(&mut s, "irc.example.net:6697", None).is_ok());
+        assert_eq!(slot(&s, "irc.example.net", 6697).mode, PoolTlsMode::Off);
+        assert!(servers_add_tls(&mut s, "irc.example.net:6697", Some("verify")).is_ok());
+        let p = slot(&s, "irc.example.net", 6697);
+        assert!(p.have && p.mode == PoolTlsMode::Verify && !p.by_auto);
+        assert!(s.local_servers.len() == 1 && s.local_tls.len() == 1);
+        assert!(servers_add_tls(&mut s, "irc.example.net:6697", Some("maybe")).is_err());
+        let e = servers_add_tls(&mut s, "irc.example.net:6697", None).unwrap_err();
+        assert!(e.contains("already listed"));
+        assert_eq!(slot(&s, "irc.example.net", 6697).mode, PoolTlsMode::Verify);
+    }
+
+    /// DL-09 (fix1224b_bot_hub_probe tls_table_full): the local TLS table full of
+    /// dormant records: a TLS word on a listed / a new server is stored, never
+    /// reported and lost
+    #[test]
+    fn plus_server_word_with_a_full_tls_table_is_stored() {
+        for fresh in [false, true] {
+            let mut s = mkstate();
+            if !fresh {
+                assert!(servers_add_tls(&mut s, "irc.listed.example:6697", None).is_ok());
+            }
+            s.local_tls.clear();
+            for i in 0..MAX_SERVERS {
+                let t = PoolTls {
+                    uuid: uuid_of(&format!("gone{i}.example"), 6697),
+                    mode: PoolTlsMode::Noverify,
+                    ..Default::default()
+                };
+                assert!(tlsrec_put(&mut s.local_tls, MAX_SERVERS, &t, 5, false));
+            }
+            assert!(servers_add_tls(&mut s, "irc.listed.example:6697", Some("verify")).is_ok());
+            let p = slot(&s, "irc.listed.example", 6697);
+            assert!(p.have && p.mode == PoolTlsMode::Verify, "fresh={fresh}");
+        }
+    }
+
+    /// BB-6 (fix1224b_bot_irc_probe): `+server NAME verify` on a standalone bot
+    /// releases the hold set under the old setting
+    #[test]
+    fn plus_server_word_releases_the_old_hold() {
+        let mut s = mkstate();
+        s.local_servers = vec!["tls.example.net:7000".into(), "irc.example.net:6667".into()];
+        servers_rebuild(&mut s);
+        let sig = slot_tls_sig(&s, 0).unwrap();
+        s.server_blocks[0] = ServerBlock {
+            kind: ServerBlockKind::NeedsTls,
+            until: now() + 3000,
+            strikes: 1,
+            tls_sig: sig,
+            ..Default::default()
+        };
+        assert!(servers_add_tls(&mut s, "tls.example.net:7000", Some("verify")).is_ok());
+        assert_eq!(s.server_blocks[0].kind, ServerBlockKind::None);
+    }
+
+    /// BB-7 (fix1224b_bot_irc_probe): the next free slot after the live one, wrapping
+    #[test]
+    fn next_slot_follows_the_order_and_wraps() {
+        let mut s = mkstate();
+        s.server_list = vec!["a:6667".into(), "b:6667".into(), "c:6667".into()];
+        s.server_blocks = vec![ServerBlock::default(); 3];
+        s.irc_server_idx = Some(0);
+        assert_eq!(next_slot(&s, 1000), Some(1));
+        s.irc_server_idx = Some(2);
+        assert_eq!(next_slot(&s, 1000), Some(0));
+        s.server_blocks[0] = ServerBlock {
+            kind: ServerBlockKind::BannedTemp,
+            until: 2000,
+            ..Default::default()
+        };
+        assert_eq!(next_slot(&s, 1000), Some(1)); // a held one is skipped
+        s.server_blocks[1].kind = ServerBlockKind::BannedPerm;
+        assert_eq!(next_slot(&s, 1000), None); // nothing free: the old pick
+        s.server_list.truncate(1);
+        s.server_blocks.truncate(1);
+        s.irc_server_idx = Some(0);
+        assert_eq!(next_slot(&s, 1000), None);
+    }
+
+    /// tls1222_bot_probe reports(): no hub, nothing sent, nothing breaks
+    #[test]
+    fn tls_reports_without_hub_and_hostile_text() {
+        let mut s = mkstate();
+        let u = uuid_of("irc.example.net", 6697);
+        tls_report(
+            &mut s,
+            &u,
+            "tlsbad",
+            "self-signed certificate",
+            "irc.example.net",
+        );
+        tls_report(&mut s, "", "tlsbad", "x", "");
+        tls_report(&mut s, &u, "nonsense", "x", "");
+        let hostile = "x".repeat(599);
+        tls_report(&mut s, &u, "tlsbad", &hostile, &hostile);
+        assert!(s.tls_last.entry.is_empty()); // no hub: nothing kept
+        let det = pool_rec::tls_detail_format(
+            "a|b\x01\x1b[31mc",
+            "n1.example.net\r\n|n2",
+            pool_rec::POOL_TLS_DETAIL_MAX + 8,
+        )
+        .unwrap();
+        assert!(!det.contains(['|', '\r', '\n', '\x1b']));
+        let det =
+            pool_rec::tls_detail_format(&hostile, &hostile, pool_rec::POOL_TLS_DETAIL_MAX + 8)
+                .unwrap();
+        assert!(det.len() <= pool_rec::POOL_TLS_DETAIL_MAX);
+        let (r, n) = pool_rec::tls_detail_parse(
+            "self-signed certificate; names: a.example.net b.example.net",
+        );
+        assert_eq!(
+            (r.as_str(), n.as_str()),
+            ("self-signed certificate", "a.example.net b.example.net")
+        );
+    }
+
+    /// tls1222_bot_probe report_resend(): once per hub link, only on that server
+    #[test]
+    fn tls_report_resend_once_per_link() {
+        let mut s = mkstate();
+        s.hubs.push(crate::state::HubEntry::default());
+        let u = uuid_of("irc.example.net", 6697);
+        s.irc_link = "up".into();
+        s.irc_link_entry = u.clone();
+        OUT.with(|o| *o.borrow_mut() = Some(Vec::new()));
+        TLS_LINK.with(|t| t.set(true));
+        LINK_OK.with(|l| l.set(false)); // no hub link: kept
+        tls_report(&mut s, &u, "tlsok", "ok", "");
+        assert!(!s.tls_last.sent && s.tls_last.entry == u);
+        LINK_OK.with(|l| l.set(true));
+        tls_report_resend(&mut s);
+        let got = OUT
+            .with(|o| o.borrow_mut().as_mut().map(std::mem::take))
+            .unwrap();
+        assert_eq!(got, vec![format!("{u}|tlsok||ok")]);
+        tls_report_resend(&mut s);
+        assert!(OUT.with(|o| o.borrow().as_ref().unwrap().is_empty())); // this link has it
+        tls_report_hub_down(&mut s); // the hub restarted
+        tls_report_resend(&mut s);
+        assert_eq!(OUT.with(|o| o.borrow().as_ref().unwrap().len()), 1);
+        OUT.with(|o| o.borrow_mut().as_mut().unwrap().clear());
+        tls_report_hub_down(&mut s);
+        s.irc_link_entry = "x".repeat(36); // on another server now
+        tls_report_resend(&mut s);
+        assert!(OUT.with(|o| o.borrow().as_ref().unwrap().is_empty())); // no old check
+        // a tlsneeds report is not kept for a resend
+        let mut s2 = mkstate();
+        s2.hubs.push(crate::state::HubEntry::default());
+        tls_report(
+            &mut s2,
+            &u,
+            "tlsneeds",
+            "plain connect answered with a TLS alert",
+            "",
+        );
+        assert!(s2.tls_last.entry.is_empty());
+        OUT.with(|o| *o.borrow_mut() = None);
+    }
 
     #[test]
     fn cfg_line_caps_match_pool_rec() {

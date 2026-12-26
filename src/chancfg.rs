@@ -723,11 +723,10 @@ pub fn bot_ban(
         if expires <= t {
             return false; // the hub takes only timed bot bans
         }
-        if old
-            .as_ref()
-            .is_some_and(|o| o.active && o.setter != state.bot_uuid)
-        {
-            return false; // never overwrite another setter's active ban (hub rule)
+        if old.as_ref().is_some_and(|o| {
+            o.active && o.setter != state.bot_uuid && (o.expires == 0 || o.expires > t)
+        }) {
+            return false; // never overwrite another setter's live ban (hub rule); a run-out one may be
         }
         let c = if b.chan.starts_with(['#', '&']) {
             channel::find(state, &b.chan).map(|ci| &state.chans[ci])
@@ -1150,6 +1149,31 @@ mod tests {
         assert_eq!(parse_ll("0012"), Some(12));
         assert_eq!(parse_ll("-1"), None);
         assert_eq!(parse_ll(&"9".repeat(19)), None);
+    }
+
+    #[test]
+    fn r3_a_run_out_record_of_another_setter_does_not_block() {
+        let mut st = BotState::for_test();
+        let t = now();
+        st.cfg_bans.push(CfgBan {
+            chan: "#c".into(),
+            mask: "*!*@bad.host".into(),
+            setter: "22222222-2222-4222-8222-222222222222".into(),
+            expires: t - 5,
+            ts: t - 100,
+            active: true,
+            ..CfgBan::default()
+        });
+        assert!(bot_ban(
+            &mut st,
+            "#c",
+            "*!*@bad.host",
+            t + 600,
+            None,
+            None,
+            false
+        ));
+        assert_eq!(st.cfg_bans[0].setter, st.bot_uuid);
     }
 
     #[test]
